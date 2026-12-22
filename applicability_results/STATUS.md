@@ -1,6 +1,6 @@
 # Applicability sweep — graph workloads
 
-There are 34 workload tarballs total under `Workloads/` (`Workloads/headline/*.tar.gz`,
+There are 31 workload tarballs total under `Workloads/` (`Workloads/headline/*.tar.gz`,
 `Workloads/microbench/*.tar.gz`, and `Workloads/models/*.tar.gz`), all DVC-tracked. This ledger records, for every
 workload, every graph inside it, and every engine hipDNN discovers as a candidate: did the engine get discovered,
 and did the run succeed?
