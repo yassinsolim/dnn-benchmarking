@@ -87,6 +87,7 @@ _FLOP_HANDLERS = {
     # bwd. BatchnormFwdAttributes / BatchnormBwdAttributes are kept as
     # aliases for older graph snapshots.
     "BatchnormInferenceAttributes": batchnorm_inference_flops,
+    "BatchnormInferenceAttributesVarianceExt": batchnorm_inference_flops,
     "BatchnormAttributes": batchnorm_training_flops,
     "BatchnormFwdAttributes": batchnorm_training_flops,
     "BatchnormBackwardAttributes": batchnorm_backward_flops,
