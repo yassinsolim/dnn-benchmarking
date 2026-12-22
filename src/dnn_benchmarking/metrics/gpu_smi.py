@@ -23,7 +23,8 @@ The split keeps the per-call telemetry methods on the probe focused on
 fragile import / init / handle-lookup logic in one testable place.
 """
 
-from typing import Any, Dict, Optional
+import os
+from typing import Any, Dict, List, Optional
 
 from ._diagnostic import warn_once
 
@@ -103,6 +104,46 @@ def is_amdsmi_available() -> bool:
         return False
 
 
+def _physical_gpu_index(device_index: int) -> Optional[int]:
+    """Map a GPU index as this process sees it to the host's GPU index.
+
+    amdsmi lists every GPU and ignores the visibility variables. The ROCm
+    runtime applies ROCR_VISIBLE_DEVICES first; HIP_VISIBLE_DEVICES (or its
+    alias CUDA_VISIBLE_DEVICES) then indexes into what is left. Returns None
+    when the index is not visible or the entry is not an ordinal (a UUID).
+    """
+    hip_visible = os.environ.get("HIP_VISIBLE_DEVICES") or os.environ.get(
+        "CUDA_VISIBLE_DEVICES"
+    )
+    for visible in (hip_visible, os.environ.get("ROCR_VISIBLE_DEVICES")):
+        if not visible:
+            continue
+        entries = [entry.strip() for entry in visible.split(",")]
+        if device_index >= len(entries) or not entries[device_index].isdecimal():
+            return None
+        device_index = int(entries[device_index])
+    return device_index
+
+
+def _amdsmi_index(amdsmi: Any, handles: List[Any], hip_id: int) -> int:
+    """Map a host HIP id to its position in amdsmi's list; the orders can differ.
+
+    Falls back to the same position when amdsmi does not report HIP ids
+    (before ROCm 6.4).
+    """
+    query = getattr(amdsmi, "amdsmi_get_gpu_enumeration_info", None)
+    if query is None:
+        return hip_id
+    for position, handle in enumerate(handles):
+        try:
+            info = query(handle)
+        except amdsmi.AmdSmiException:
+            continue
+        if info.get("hip_id") == hip_id:
+            return position
+    return hip_id
+
+
 class AmdsmiSession:
     """Process-wide amdsmi lifecycle: import, init, processor handles.
 
@@ -138,9 +179,10 @@ class AmdsmiSession:
     def handle(self, device_index: int) -> Optional[Any]:
         """Return the amdsmi processor handle for ``device_index``.
 
-        Lazily runs ``amdsmi_init`` on first use. Returns ``None`` if
-        amdsmi is missing, init fails, the handle list is unavailable,
-        or the device index is out of range.
+        ``device_index`` counts the GPUs visible to this process. Lazily
+        runs ``amdsmi_init`` on first use. Returns ``None`` if amdsmi is
+        missing, init fails, the handle list is unavailable, or the device
+        index is out of range or cannot be mapped to a host GPU.
         """
         if device_index in self._handles:
             return self._handles[device_index]
@@ -163,15 +205,25 @@ class AmdsmiSession:
             warn_once("amdsmi", f"get_processor_handles failed: {e}")
             return None
 
-        if not handles or device_index >= len(handles):
+        physical_index = _physical_gpu_index(device_index)
+        if physical_index is None:
             warn_once(
                 "amdsmi",
-                f"device index {device_index} out of range "
+                f"cannot map device index {device_index} to a host GPU from the "
+                "*_VISIBLE_DEVICES variables; GPU snapshot disabled",
+            )
+            return None
+
+        position = _amdsmi_index(amdsmi, handles, physical_index)
+        if position >= len(handles):
+            warn_once(
+                "amdsmi",
+                f"device index {physical_index} out of range "
                 f"({len(handles)} handles)",
             )
             return None
 
-        self._handles[device_index] = handles[device_index]
+        self._handles[device_index] = handles[position]
         return self._handles[device_index]
 
 

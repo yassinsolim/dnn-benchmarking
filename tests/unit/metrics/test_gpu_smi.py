@@ -21,7 +21,11 @@ from dnn_benchmarking.metrics._diagnostic import reset as _reset_warns
 
 
 @pytest.fixture(autouse=True)
-def _reset_warn_state():
+def _reset_state(monkeypatch):
+    # The probe maps device indexes through these, so a value inherited from
+    # the developer's shell would change which fake handle it picks.
+    for name in ("HIP", "CUDA", "ROCR"):
+        monkeypatch.delenv(f"{name}_VISIBLE_DEVICES", raising=False)
     _reset_warns()
     # AmdsmiSession caches an init flag and a handle map; the module
     # holds a singleton instance. Drop both for test isolation so each

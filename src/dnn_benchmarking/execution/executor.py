@@ -40,18 +40,26 @@ _DATA_TYPE_STR_MAP = {
 }
 
 
-def _resolve_data_type(hipdnn: Any, type_str: str) -> Optional[Any]:
+def _is_unset_data_type(type_str: Optional[str]) -> bool:
+    """True for hipDNN's UNSET type, which its JSON writes as "unset" or null."""
+    return type_str is None or type_str.lower() == "unset"
+
+
+def _resolve_data_type(hipdnn: Any, type_str: Optional[str]) -> Optional[Any]:
     """Resolve a data type string to a hipdnn.DataType enum value.
 
     Args:
         hipdnn: The hipdnn_frontend module.
-        type_str: Data type string from graph JSON (e.g. "FLOAT", "HALF").
+        type_str: Data type string from graph JSON (e.g. "FLOAT", "HALF"), or
+            None for a JSON null.
 
     Returns:
         Matching hipdnn.DataType enum value, or None if the string is not
         a recognised data type. Callers should skip configuring the graph
         attribute when None is returned and let hipDNN inference resolve it.
     """
+    if _is_unset_data_type(type_str):
+        return None
     enum_name = _DATA_TYPE_STR_MAP.get(type_str.upper())
     if enum_name is None:
         return None
@@ -153,14 +161,18 @@ class Executor:
             if compute_dt is not None:
                 self._graph.set_compute_data_type(compute_dt)
 
-        # Normalise node compute_data_type: from_json rejects "unset", which
-        # hipDNN emits when the caller leaves the field unset. Promote to the
-        # graph-level compute type so the serialised form round-trips cleanly.
+        # Normalise node compute_data_type: hipDNN rejects a node whose type is
+        # unset. Promote to the graph-level compute type, or to float when the
+        # graph leaves that unset too (which hipDNN allows).
         if graph_dict.get("nodes"):
-            graph_cdt = graph_dict.get("compute_data_type", "float")
+            graph_cdt = graph_dict.get("compute_data_type")
+            if _is_unset_data_type(graph_cdt):
+                graph_cdt = "float"
             changed = False
             for node in graph_dict["nodes"]:
-                if node.get("compute_data_type", "").lower() == "unset":
+                if "compute_data_type" in node and _is_unset_data_type(
+                    node["compute_data_type"]
+                ):
                     node["compute_data_type"] = graph_cdt
                     changed = True
             if changed:
