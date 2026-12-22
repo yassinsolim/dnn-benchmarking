@@ -38,12 +38,18 @@ def apply_config_file(args: argparse.Namespace) -> None:
     provided = set(vars(args))
     config_path = getattr(args, "config", None)
     overrides: Dict[str, Any] = {}
+    engine_plugin_paths = False
     if config_path is not None:
         path = Path(config_path)
         raw = _load_toml(path)
         overrides = _normalise_config(raw, path)
+        engine_plugin_paths = "plugin_path" in overrides and "plugin_path" not in raw
 
-    if "engine" in provided or "plugin_path" in provided:
+    # Per-engine plugin paths pair one-to-one with the config's engine list, so
+    # overriding either half on the command line replaces the whole matrix.
+    # Otherwise the two are independent: --engine keeps a top-level config
+    # plugin_path and --plugin-path keeps the config's engine IDs.
+    if engine_plugin_paths and ("engine" in provided or "plugin_path" in provided):
         overrides.pop("engine", None)
         overrides.pop("plugin_path", None)
 
@@ -56,15 +62,18 @@ def apply_config_file(args: argparse.Namespace) -> None:
 
 
 def _load_toml(path: Path) -> Dict[str, Any]:
-    if not path.exists():
+    if not path.is_file():
         raise ValueError(f"Config file not found: {path}")
     try:
-        with path.open("rb") as f:
-            data = tomllib.load(f)
+        # utf-8-sig: Windows editors and PowerShell 5.1 prepend a BOM, which
+        # TOML rejects as an invalid first statement.
+        data = tomllib.loads(path.read_text(encoding="utf-8-sig"))
+    except OSError as e:
+        raise ValueError(f"Cannot read config file {path}: {e}") from e
+    except UnicodeDecodeError as e:
+        raise ValueError(f"Config file is not valid UTF-8: {path}") from e
     except tomllib.TOMLDecodeError as e:
         raise ValueError(f"Invalid TOML config {path}: {e}") from e
-    if not isinstance(data, dict):
-        raise ValueError(f"Config file must contain a TOML table: {path}")
     return data
 
 

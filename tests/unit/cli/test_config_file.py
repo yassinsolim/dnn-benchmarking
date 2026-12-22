@@ -210,6 +210,73 @@ plugin_path = "/plugins/a"
     assert not hasattr(args, "_config_engine_names")
 
 
+def test_cli_engine_keeps_top_level_config_plugin_path(tmp_path: Path) -> None:
+    """A shared plugin_path is not tied to an engine list, so narrowing the
+    engines must not send the run back to the default plugin directory."""
+    config = _write_config(
+        tmp_path / "bench.toml",
+        """
+version = 1
+graphs = ["g.json"]
+plugin_path = "plugins"
+""",
+    )
+
+    args = _parse_with_config(["--config", str(config), "--engine", "9"])
+
+    assert args.engine == [9]
+    assert args.plugin_path == [tmp_path / "plugins"]
+
+
+def test_cli_plugin_path_keeps_config_engines_without_plugin_paths(
+    tmp_path: Path,
+) -> None:
+    """Pointing at another plugin build must not widen the run to every engine."""
+    config = _write_config(
+        tmp_path / "bench.toml",
+        """
+version = 1
+graphs = ["g.json"]
+
+[[engines]]
+id = 2
+
+[[engines]]
+id = 1
+""",
+    )
+    plugins = tmp_path / "other-build"
+
+    args = _parse_with_config(["--config", str(config), "--plugin-path", str(plugins)])
+
+    assert args.engine == [2, 1]
+    assert args.plugin_path == [plugins]
+
+
+def test_cli_plugin_path_replaces_config_engine_matrix(tmp_path: Path) -> None:
+    config = _write_config(
+        tmp_path / "bench.toml",
+        """
+version = 1
+graphs = ["g.json"]
+
+[[engines]]
+id = 2
+plugin_path = "/plugins/b"
+
+[[engines]]
+id = 1
+plugin_path = "/plugins/a"
+""",
+    )
+    plugins = tmp_path / "other-build"
+
+    args = _parse_with_config(["--config", str(config), "--plugin-path", str(plugins)])
+
+    assert not hasattr(args, "engine") or args.engine is None
+    assert args.plugin_path == [plugins]
+
+
 def test_comparison_table_is_rejected_as_unknown_field(tmp_path: Path) -> None:
     config = _write_config(
         tmp_path / "bench.toml",
@@ -483,3 +550,67 @@ def test_missing_graph_without_config_errors(capsys) -> None:
 
     assert exc.value.code == 2
     assert "--graph is required" in capsys.readouterr().err
+
+
+def test_config_with_utf8_bom_loads(tmp_path: Path) -> None:
+    """PowerShell 5.1 `Set-Content -Encoding UTF8` and Notepad write a BOM."""
+    config = tmp_path / "bench.toml"
+    config.write_bytes(b'\xef\xbb\xbfversion = 1\ngraphs = ["g.json"]\niters = 7\n')
+
+    args = _parse_with_config(["--config", str(config)])
+
+    assert args.iters == 7
+    assert args.graph == [str(tmp_path / "g.json")]
+
+
+def test_config_path_that_is_a_directory_is_a_usage_error(
+    tmp_path: Path, capsys
+) -> None:
+    """A directory used to escape as PermissionError/IsADirectoryError."""
+    main_module = importlib.import_module("dnn_benchmarking.cli.main")
+
+    with (
+        patch("sys.argv", ["dnn-benchmark", "--config", str(tmp_path)]),
+        pytest.raises(SystemExit) as exc,
+    ):
+        main_module.main()
+
+    assert exc.value.code == 2
+    assert f"Config file not found: {tmp_path}" in capsys.readouterr().err
+
+
+def test_config_that_is_not_utf8_names_the_file(tmp_path: Path) -> None:
+    config = tmp_path / "bench.toml"
+    config.write_bytes(
+        'version = 1\n# caf\xe9\ngraphs = ["g.json"]\n'.encode("latin-1")
+    )
+    args = create_parser(suppress_defaults=True).parse_args(["--config", str(config)])
+
+    with pytest.raises(ValueError) as exc:
+        apply_config_file(args)
+
+    assert str(exc.value) == f"Config file is not valid UTF-8: {config}"
+
+
+def test_config_cache_dir_is_relative_to_config_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Like every other path key; it used to follow the current directory, so
+    the same config selected a different winner cache per launch directory."""
+    config_dir = tmp_path / "configs"
+    config_dir.mkdir()
+    config = _write_config(
+        config_dir / "bench.toml",
+        """
+version = 1
+graphs = ["g.json"]
+cache_dir = "phase-a"
+""",
+    )
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    monkeypatch.chdir(elsewhere)
+
+    args = _parse_with_config(["--config", str(config)])
+
+    assert Path(args.cache_dir) == config_dir / "phase-a"
