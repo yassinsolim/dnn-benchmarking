@@ -4,6 +4,7 @@
 """Graph file resolution utilities: tarball extraction and glob expansion."""
 
 import glob as _glob
+import os
 import tarfile
 import tempfile
 from pathlib import Path
@@ -18,6 +19,11 @@ def is_tarball(path: str) -> bool:
     """Return True if path looks like a tarball by suffix."""
     p = path.lower()
     return any(p.endswith(s) for s in _TARBALL_SUFFIXES)
+
+
+def _is_json(path: str) -> bool:
+    """Return True if path has a .json suffix, case-insensitive like is_tarball."""
+    return path.lower().endswith(".json")
 
 
 def extract_tarball(tarball_path: str) -> Tuple[tempfile.TemporaryDirectory, List[str]]:
@@ -42,7 +48,7 @@ def extract_tarball(tarball_path: str) -> Tuple[tempfile.TemporaryDirectory, Lis
     try:
         with tarfile.open(tarball_path) as tf:
             json_members = [
-                m for m in tf.getmembers() if m.name.endswith(".json") and m.isfile()
+                m for m in tf.getmembers() if _is_json(m.name) and m.isfile()
             ]
             if not json_members:
                 raise GraphLoadError(f"No .json files found in tarball: {tarball_path}")
@@ -56,7 +62,13 @@ def extract_tarball(tarball_path: str) -> Tuple[tempfile.TemporaryDirectory, Lis
             f"Failed to extract tarball {tarball_path}: {exc}"
         ) from exc
 
-    extracted = sorted(_glob.glob(f"{tmpdir.name}/**/*.json", recursive=True))
+    # Escape the directory: a TEMP path containing "[" would otherwise be read
+    # as a glob character class and match nothing.
+    extracted = sorted(
+        p
+        for p in _glob.glob(f"{_glob.escape(tmpdir.name)}/**/*", recursive=True)
+        if _is_json(p)
+    )
     return tmpdir, extracted
 
 
@@ -82,6 +94,11 @@ def resolve_graph_files(
     Raises:
         GraphLoadError: If a tarball cannot be opened or extracted.
     """
+    if not graph_arg.strip():
+        # Path("") is the current directory, so a blank argument (an unset
+        # shell variable, say) would otherwise walk the whole working tree.
+        raise GraphLoadError("Graph path is empty")
+
     tmpdirs: List[tempfile.TemporaryDirectory] = []
     resolved_files: List[str] = []
     tarball_source: Optional[str] = None
@@ -96,8 +113,11 @@ def resolve_graph_files(
 
     # Bare directory: recursively collect JSON files and extract tarballs.
     if Path(graph_arg).is_dir():
-        all_files = sorted(_glob.glob(f"{graph_arg}/**/*", recursive=True))
-        jsons = [p for p in all_files if p.endswith(".json")]
+        # Escape the directory name: "runs[v2]" is a real path here, not a
+        # character class, and unescaped it silently matches nothing.
+        pattern = f"{_glob.escape(graph_arg)}/**/*"
+        all_files = sorted(_glob.glob(pattern, recursive=True))
+        jsons = [p for p in all_files if _is_json(p)]
         tarballs = [p for p in all_files if is_tarball(p)]
         if tarballs:
             tarball_source = graph_arg
@@ -108,13 +128,15 @@ def resolve_graph_files(
         resolved_files.extend(jsons)
         return tmpdirs, sorted(resolved_files), tarball_source
 
-    # Glob expansion (or plain path that may be a single JSON)
-    matched = sorted(_glob.glob(graph_arg, recursive=True))
-    if not matched and Path(graph_arg).is_file():
+    # A path that names an existing file is that file, even when its name
+    # contains glob metacharacters ("g[1].json" must not resolve to "g1.json").
+    if Path(graph_arg).is_file():
         matched = [graph_arg]
+    else:
+        matched = sorted(_glob.glob(graph_arg, recursive=True))
 
     tarballs = [p for p in matched if is_tarball(p)]
-    jsons = [p for p in matched if p.endswith(".json")]
+    jsons = [p for p in matched if _is_json(p)]
 
     if tarballs:
         tarball_source = graph_arg
@@ -143,18 +165,29 @@ def resolve_graph_files_multi(
         tarball_source string for reporting or None).
 
     Raises:
-        GraphLoadError: If any tarball cannot be opened or extracted.
+        GraphLoadError: If any tarball cannot be opened or extracted, or an
+            argument names nothing that exists.
     """
     all_tmpdirs: List[tempfile.TemporaryDirectory] = []
-    seen: dict[str, None] = {}
+    # Keyed by normalized absolute path so "g.json", "./g.json" and the
+    # absolute spelling are one graph, not three benchmark rows. The first
+    # spelling given is the one reported.
+    seen: dict[str, str] = {}
     tarball_source: Optional[str] = None
 
     for arg in graph_args:
         tmpdirs, files, tb_source = resolve_graph_files(arg)
         all_tmpdirs.extend(tmpdirs)
+        if not files and not Path(arg).exists():
+            # A mistyped path or a pattern matching nothing must not be
+            # dropped just because the other arguments resolved: the suite
+            # would then be reported complete with graphs missing.
+            for td in all_tmpdirs:
+                td.cleanup()
+            raise GraphLoadError(f"No graph files found matching: {arg}")
         for f in files:
-            seen.setdefault(f)
+            seen.setdefault(os.path.normcase(os.path.abspath(f)), f)
         if tb_source is not None:
             tarball_source = tb_source
 
-    return all_tmpdirs, sorted(seen), tarball_source
+    return all_tmpdirs, sorted(seen.values()), tarball_source
