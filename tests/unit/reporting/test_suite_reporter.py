@@ -971,3 +971,112 @@ class TestOracleReporting:
         )
         out = output.getvalue()
         assert "Oracle (auto-tuned): unavailable — no autotune candidate" in out
+
+    def test_verbose_calls_a_slower_tuned_plan_slower(self) -> None:
+        """A tuned plan can lose to warm OOTB; it must not print "faster"."""
+        pe = _make_pe_success()
+        pe.oracle = _make_oracle(
+            gpu_kernel_stats=BenchmarkStats(
+                mean_ms=0.625,
+                std_ms=0.01,
+                min_ms=0.6,
+                max_ms=0.65,
+                p95_ms=0.64,
+                p99_ms=0.645,
+            )
+        )
+        pe.oracle_delta = build_oracle_delta(pe.oracle)
+        output = io.StringIO()
+        Reporter(output=output).print_verbose_graph_result(
+            self._graph_with(pe), SuiteConfig()
+        )
+        out = output.getvalue()
+        assert "Tuned vs warm OOTB: 0.125 ms slower, 0.80x" in out
+        assert "faster" not in out
+
+    def test_verbose_calls_a_faster_tuned_plan_faster(self) -> None:
+        pe = _make_pe_success()
+        pe.oracle = _make_oracle()
+        pe.oracle_delta = build_oracle_delta(pe.oracle)
+        output = io.StringIO()
+        Reporter(output=output).print_verbose_graph_result(
+            self._graph_with(pe), SuiteConfig()
+        )
+        assert "Tuned vs warm OOTB: 0.250 ms faster, 2.00x" in output.getvalue()
+
+
+class TestFailureReasons:
+    """Errors and failed validations must say why, in both output modes."""
+
+    def _failed_correctness(self, error_message: object = None) -> CorrectnessResult:
+        return CorrectnessResult(
+            execution_success=True,
+            tolerance_match=False,
+            rtol=1.5e-3,
+            atol=2.5e-6,
+            max_abs_diff=float("inf"),
+            max_rel_diff=float("inf"),
+            error_message=error_message,
+        )
+
+    def test_table_prints_error_message_for_errored_row(self) -> None:
+        graph = GraphResult(
+            graph_name="g",
+            graph_path="/tmp/g.json",
+            results=[
+                _make_pe_success(provider="miopen"),
+                ProviderEngineResult(
+                    provider="mlir",
+                    engine_id=2,
+                    status="error",
+                    error_message="CUDA out of memory",
+                ),
+            ],
+        )
+        output = io.StringIO()
+
+        Reporter(output=output).print_graph_result_table(graph)
+
+        out = output.getvalue()
+        assert "  mlir error: CUDA out of memory" in out
+        assert "miopen passed:" not in out
+
+    def test_table_prints_validation_failure_reason(self) -> None:
+        pe = _make_pe_success(
+            correctness=self._failed_correctness("actual contains NaN or Inf values")
+        )
+        graph = GraphResult(graph_name="g", graph_path="/tmp/g.json", results=[pe])
+        output = io.StringIO()
+
+        Reporter(output=output).print_graph_result_table(graph)
+
+        assert "  miopen failed: actual contains NaN or Inf values" in output.getvalue()
+
+    def test_verbose_prints_validation_failure_reason(self) -> None:
+        pe = _make_pe_success(
+            correctness=self._failed_correctness(
+                "Reference provider 'pytorch' did not produce output tensor UID 7"
+            )
+        )
+        graph = GraphResult(graph_name="g", graph_path="/tmp/g.json", results=[pe])
+        output = io.StringIO()
+
+        Reporter(output=output).print_verbose_graph_result(
+            graph, SuiteConfig(validation=ValidationConfig(provider="pytorch"))
+        )
+
+        out = output.getvalue()
+        assert "Reference Validation: FAILED" in out
+        assert "Reason: Reference provider 'pytorch' did not produce output" in out
+
+    def test_verbose_prints_tolerances_without_rounding(self) -> None:
+        """rtol=1.5e-3 used to be printed as 2e-03, atol=2.5e-6 as 2e-06."""
+        pe = _make_pe_success(correctness=self._failed_correctness())
+        graph = GraphResult(graph_name="g", graph_path="/tmp/g.json", results=[pe])
+        output = io.StringIO()
+
+        Reporter(output=output).print_verbose_graph_result(
+            graph, SuiteConfig(validation=ValidationConfig(provider="pytorch"))
+        )
+
+        assert "(rtol=0.0015, atol=2.5e-06)" in output.getvalue()

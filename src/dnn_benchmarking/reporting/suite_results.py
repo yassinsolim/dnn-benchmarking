@@ -9,6 +9,7 @@ statistics and correctness data. Error entries carry status + message only.
 """
 
 import json
+import math
 import os
 import socket
 import sys
@@ -20,6 +21,23 @@ from typing import Any, Dict, List, Literal, NamedTuple, Optional
 from ..common import torch_support
 from ..metrics.arch import detect_arch
 from .statistics import BenchmarkStats
+
+
+def _strict_json(value: Any) -> Any:
+    """Return ``value`` with non-finite floats replaced by None.
+
+    ``json.dumps`` writes inf/nan as the bare tokens ``Infinity``/``NaN``.
+    Those are not JSON: jq, JavaScript and most non-Python parsers reject the
+    whole file. They do occur here: the comparator reports an infinite diff
+    for NaN/Inf outputs and shape mismatches.
+    """
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, dict):
+        return {key: _strict_json(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_strict_json(item) for item in value]
+    return value
 
 
 @dataclass
@@ -34,7 +52,8 @@ class CorrectnessResult:
         atol: Absolute tolerance used.
         max_abs_diff: Maximum absolute difference (if comparison was performed).
         max_rel_diff: Maximum relative difference (if comparison was performed).
-        error_message: Explanation when tolerance_match is None.
+        error_message: Explanation when tolerance_match is None, or the
+            reason a comparison failed.
     """
 
     execution_success: bool
@@ -801,7 +820,7 @@ class SuiteResult:
         Returns:
             JSON string representation.
         """
-        return json.dumps(self.to_dict(), indent=indent)
+        return json.dumps(_strict_json(self.to_dict()), indent=indent, allow_nan=False)
 
     def save_json(self, path: str) -> None:
         """Write suite results to JSON file.
