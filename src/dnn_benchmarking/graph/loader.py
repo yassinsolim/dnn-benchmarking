@@ -32,18 +32,31 @@ class GraphLoader:
             Parsed JSON as a dictionary.
 
         Raises:
-            GraphLoadError: If file cannot be read or parsed.
+            GraphLoadError: If file cannot be read or parsed, or its root is
+                not a JSON object.
         """
         if not path.exists():
             raise GraphLoadError(f"Graph file not found: {path}")
 
         try:
-            with open(path, "r") as f:
-                return json.load(f)
+            # JSON is UTF-8 by specification; the locale default (cp1252 on
+            # Windows) would garble or reject non-ASCII names. utf-8-sig also
+            # accepts the BOM that Windows editors and PowerShell prepend.
+            with open(path, "r", encoding="utf-8-sig") as f:
+                graph_json = json.load(f)
         except json.JSONDecodeError as e:
             raise GraphLoadError(f"Invalid JSON in graph file: {e}") from e
+        except UnicodeDecodeError as e:
+            raise GraphLoadError(f"Graph file is not valid UTF-8: {e}") from e
         except OSError as e:
             raise GraphLoadError(f"Cannot read graph file: {e}") from e
+
+        if not isinstance(graph_json, dict):
+            raise GraphLoadError(
+                "Graph JSON root must be an object, got "
+                f"{type(graph_json).__name__}: {path}"
+            )
+        return graph_json
 
     def validate(self, graph_json: Dict[str, Any]) -> None:
         """Validate that graph contains only supported operations.
@@ -91,7 +104,8 @@ class GraphLoader:
         output_uids = set()
 
         for node in graph_json.get("nodes", []):
-            outputs = node.get("outputs", {})
+            # hipDNN serializes an absent map as null.
+            outputs = node.get("outputs") or {}
             for key, value in outputs.items():
                 if isinstance(value, int):
                     output_uids.add(value)
