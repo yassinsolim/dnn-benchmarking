@@ -151,6 +151,29 @@ class TestArrayComparator:
 
         assert result.passed is True
 
+    def test_scalar_arrays_within_tolerance_pass(self) -> None:
+        """A rank-0 tensor (dims ``[]``) is one value, not an unsupported shape."""
+        comparator = ArrayComparator(rtol=1e-3, atol=1e-6)
+
+        result = comparator.compare(
+            np.array(1.5, dtype=np.float32), np.array(1.5, dtype=np.float32)
+        )
+
+        assert result.passed is True
+        assert result.max_abs_diff == 0.0
+
+    def test_scalar_arrays_outside_tolerance_fail(self) -> None:
+        comparator = ArrayComparator(rtol=1e-3, atol=1e-6)
+
+        result = comparator.compare(
+            np.array(2.0, dtype=np.float32), np.array(1.5, dtype=np.float32)
+        )
+
+        assert result.passed is False
+        assert result.max_abs_diff == pytest.approx(0.5)
+        assert result.max_rel_diff == pytest.approx(0.5 / 1.5, rel=1e-5)
+        assert "Mismatch" in result.message
+
     def test_custom_labels_in_message(self) -> None:
         """Test that custom labels appear in error messages."""
         comparator = ArrayComparator()

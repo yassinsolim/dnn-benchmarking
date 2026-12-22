@@ -56,10 +56,14 @@ def run_hipdnn_suite_benchmark(
         if not per_engine_plugin_paths:
             set_plugin_path(hipdnn, config.plugin_path)
             handle = hipdnn.Handle()
-    except ImportError:
+    except ImportError as e:
+        # Keep the cause: a bindings install whose shared libraries cannot be
+        # loaded also raises ImportError, and "install the bindings" alone
+        # sends the user the wrong way.
         reporter.print_hipdnn_init_newline()
         reporter.print_error(
-            "hipdnn_frontend not available. Install hipDNN Python bindings first."
+            f"hipdnn_frontend not available ({e}). "
+            "Install hipDNN Python bindings first."
         )
         return 1
     except RuntimeError as e:

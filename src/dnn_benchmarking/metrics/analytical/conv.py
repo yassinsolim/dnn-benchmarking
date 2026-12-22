@@ -12,6 +12,10 @@ single arithmetic implementation.
 MIOpen formula (matches ``conv_driver.hpp:1750-1751``)::
 
     2 * N * C_in * R * S * K * H_out * W_out / group
+
+hipDNN graph JSON has no ``group_count`` parameter: grouping is implied by
+the weight shape ``[K, C_in / group, R, S]``, so ``C_in / group`` is read
+from the weight tensor.
 """
 
 from typing import Any, Dict, Optional
@@ -48,9 +52,17 @@ def _conv_flops_impl(
     for d in spatial_y:
         output_spatial *= int(d)
 
-    group_count = int(params.get("group_count", 1)) or 1
+    # An explicit group_count wins; otherwise the weight's channel dim is
+    # already C_in / group (the executor infers groups the same way).
+    # Dividing by a defaulted group_count of 1 overcounted every grouped or
+    # depthwise convolution by its group count.
+    explicit_groups = params.get("group_count")
+    if explicit_groups is not None:
+        c_per_group = c_in // (int(explicit_groups) or 1)
+    else:
+        c_per_group = int(w_dims[1])
 
-    return 2 * n * c_in * weight_spatial * k * output_spatial // group_count
+    return 2 * n * c_per_group * weight_spatial * k * output_spatial
 
 
 # TODO: lift the string-keyed UID lookups in the per-direction handlers

@@ -3,6 +3,7 @@
 
 """Benchmark configuration dataclasses."""
 
+import math
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
@@ -149,10 +150,15 @@ class ValidationConfig:
                 f"Invalid provider: '{self.provider}'. "
                 f"Valid options: {REFERENCE_PROVIDER_CHOICES}"
             ) from e
-        if self.rtol is not None and self.rtol < 0:
-            raise ValueError("rtol must be non-negative")
-        if self.atol is not None and self.atol < 0:
-            raise ValueError("atol must be non-negative")
+        for name, value in (("rtol", self.rtol), ("atol", self.atol)):
+            if value is None:
+                continue
+            # NaN compares false against everything, so the "< 0" check lets
+            # it through and every element then fails; inf passes anything.
+            if not math.isfinite(value):
+                raise ValueError(f"{name} must be finite, got {value}")
+            if value < 0:
+                raise ValueError(f"{name} must be non-negative")
 
     @property
     def enabled(self) -> bool:

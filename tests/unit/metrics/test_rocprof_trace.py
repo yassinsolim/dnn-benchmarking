@@ -77,6 +77,22 @@ class TestPftracePath:
         assert extra["trace"]["returncode"] == 2
         assert "failed" in extra["trace"]["error_tail"]
 
+    def test_trace_of_an_earlier_run_is_not_reported_as_this_runs(
+        self, tmp_path, _force_rocprofv3_present
+    ):
+        """The per-(graph, engine) trace directory is reused across runs.
+        When rocprofv3 exits 0 without writing a trace, the JSON must not
+        point at the previous run's file."""
+        out_dir = tmp_path / "trace_out"
+        out_dir.mkdir()
+        (out_dir / "results.pftrace").write_bytes(b"previous-run")
+
+        proc = MagicMock(returncode=0, stdout="", stderr="")
+        with patch.object(rocprof_trace, "run_capped", return_value=proc):
+            extra = rocprof_trace.run(inner_argv=["python"], out_dir=out_dir)
+        assert "path" not in extra["trace"]
+        assert extra["trace"]["warnings"] == ["no .pftrace artifact found"]
+
     def test_rocprofv3_binary_missing_returns_skipped(self, tmp_path, monkeypatch):
         monkeypatch.setattr(rocprof_trace, "resolve_rocm_tool", lambda name: None)
         extra = rocprof_trace.run(inner_argv=["python"], out_dir=tmp_path)

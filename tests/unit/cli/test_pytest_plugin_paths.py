@@ -3,6 +3,8 @@
 
 """Tests for pytest dnn plugin path option parsing."""
 
+import sys
+import sysconfig
 from pathlib import Path
 
 import pytest
@@ -116,3 +118,23 @@ def test_parse_dnn_plugin_paths_reports_all_invalid_entries(tmp_path: Path) -> N
     assert str(missing) in message
     assert str(empty) in message
     assert str(valid) not in message
+
+
+def test_parse_dnn_plugin_paths_accepts_windows_plugins(tmp_path: Path) -> None:
+    (tmp_path / "miopen_plugin.dll").write_text("", encoding="utf-8")
+
+    assert project_conftest._parse_plugin_paths(str(tmp_path)) == [tmp_path]
+
+
+@pytest.mark.parametrize("subdir", ["lib", "bin"])
+def test_venv_wheel_plugin_dirs_cover_both_wheel_layouts(
+    tmp_path: Path, monkeypatch, subdir: str
+) -> None:
+    """Linux wheels install plugins under lib/, Windows wheels under bin/."""
+    site_dir = tmp_path / "site-packages"
+    engines = site_dir / "_rocm_sdk_libraries" / subdir / "hipdnn_plugins" / "engines"
+    engines.mkdir(parents=True)
+    monkeypatch.setattr(sys, "prefix", str(tmp_path))
+    monkeypatch.setattr(sysconfig, "get_path", lambda key: str(site_dir))
+
+    assert engines.resolve() in project_conftest._venv_rocm_sdk_plugin_dirs()

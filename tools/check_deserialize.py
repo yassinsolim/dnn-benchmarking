@@ -14,13 +14,15 @@ import argparse, glob, json, os, sys
 from pathlib import Path
 
 
-def iter_files(patterns):
-    for pat in patterns:
-        pat = os.path.expanduser(pat)
-        if os.path.isdir(pat):
-            yield from glob.glob(os.path.join(pat, "**", "*.json"), recursive=True)
-        else:
-            yield from glob.glob(pat, recursive=True)
+def iter_files(pattern):
+    """The files one path argument names: a file, a directory, or a glob."""
+    path = os.path.expanduser(pattern)
+    # A file or directory that exists is taken literally, even as "run[1]".
+    if os.path.isfile(path):
+        return [path]
+    if os.path.isdir(path):
+        path = os.path.join(glob.escape(path), "**", "*.json")
+    return [f for f in glob.glob(path, recursive=True) if os.path.isfile(f)]
 
 
 def main():
@@ -32,11 +34,17 @@ def main():
     )
     ap.add_argument("--show", type=int, default=20, help="max failures to print")
     args = ap.parse_args()
+    # A redirected Windows stdout cannot encode every path or error message.
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(errors="backslashreplace")
 
-    files = sorted(set(iter_files(args.paths)))
-    if not files:
-        print("no files matched", file=sys.stderr)
+    matched = {p: iter_files(p) for p in args.paths}
+    unmatched = [p for p, found in matched.items() if not found]
+    if unmatched:
+        for p in unmatched:
+            print(f"no files matched: {p}", file=sys.stderr)
         return 2
+    files = sorted({f for found in matched.values() for f in found})
 
     loader = handle = hipdnn = None
     if args.level == "json":
@@ -73,7 +81,7 @@ def main():
                 loader.validate(g)
                 loader.extract_tensor_info(g)
             else:
-                s = Path(f).read_text()
+                s = Path(f).read_text(encoding="utf-8-sig")
                 g = hipdnn.Graph()
                 r = g.from_json(s)
                 if r.is_bad():

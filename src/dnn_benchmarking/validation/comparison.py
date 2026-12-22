@@ -127,7 +127,9 @@ class ArrayComparator:
         # temporary is updated in place after its last read. Overflow to inf
         # in float32 is a real mismatch, so its warning is not useful.
         with np.errstate(over="ignore"):
-            abs_diff = np.subtract(actual, expected, dtype=dtype)
+            # asarray: on rank-0 inputs the ufunc returns a NumPy scalar, which
+            # cannot be an ``out=`` target below.
+            abs_diff = np.asarray(np.subtract(actual, expected, dtype=dtype))
             np.abs(abs_diff, out=abs_diff)
             max_abs_diff = float(abs_diff.max())
             # Take |e| in place only on a converted copy, never on the caller's.

@@ -41,11 +41,16 @@ jobs:
       - name: Pull DVC-tracked workloads
         run: dvc pull
 
+      # One directory per tarball: several ship different graphs under the same
+      # member path, which would overwrite each other in a shared directory.
       - name: Extract workload tarballs
         run: |
-          mkdir -p /tmp/workloads-extracted
-          find Workloads -iname '*.tar.gz' -print0 \
-            | xargs -0 -n1 -I{} tar xzf {} -C /tmp/workloads-extracted
+          find Workloads -iname '*.tar.gz' -print0 |
+            while IFS= read -r -d '' tarball; do
+              dest="/tmp/workloads-extracted/${tarball%.*.*}"
+              mkdir -p "$dest"
+              tar xzf "$tarball" -C "$dest"
+            done
 
       # --level json only exercises dnn_benchmarking's pure-Python
       # GraphLoader, which doesn't know hipDNN's real node contract (tensor

@@ -98,6 +98,35 @@ def _pad_spatial(
     return F.pad(x, tuple(pad), value=value)
 
 
+def _unpadded_indices(
+    indices: torch.Tensor,
+    spatial_shape: Sequence[int],
+    pre: Sequence[int],
+    post: Sequence[int],
+) -> torch.Tensor:
+    """Map flat max-pool indices of an explicitly padded input back to the input.
+
+    ``F.max_pool*`` numbers positions within the tensor it is given, so pooling
+    a pre-padded tensor yields padded coordinates. The built-in padding path
+    reports unpadded input coordinates, and both must agree. A zero-padding
+    element that wins the max has no input coordinate; it is clamped to the
+    nearest input element.
+    """
+    if all(v == 0 for v in pre) and all(v == 0 for v in post):
+        return indices
+    remaining = indices
+    coords = []
+    for size, before, after in reversed(tuple(zip(spatial_shape, pre, post))):
+        padded_size = int(size) + int(before) + int(after)
+        coord = (remaining % padded_size - int(before)).clamp(0, int(size) - 1)
+        coords.append(coord)
+        remaining = torch.div(remaining, padded_size, rounding_mode="floor")
+    flat = torch.zeros_like(indices)
+    for size, coord in zip(spatial_shape, reversed(coords)):
+        flat = flat * int(size) + coord
+    return flat
+
+
 def _pool_function(mode: str, spatial_rank: int) -> Callable[..., Any]:
     if mode == "MAXPOOL":
         return (F.max_pool1d, F.max_pool2d, F.max_pool3d)[spatial_rank - 1]
@@ -195,6 +224,8 @@ def compile_resample_fwd(
                 )
             if return_indices:
                 y, indices = pooled
+                if not use_builtin_padding:
+                    indices = _unpadded_indices(indices, x.shape[2:], pre, post)
                 _store_planned(tensors, y_uid, y, y_shape)
                 _store_planned(tensors, index_uid_int, indices, index_shape)
             else:

@@ -225,7 +225,14 @@ for root in roots:
             ):
                 continue
             lib_dir = child.joinpath("lib")
-            if not lib_dir.is_dir() or not any(lib_dir.glob("libMIOpen.so*")):
+            # Windows wheels keep the DLLs in bin/ and only import libs in lib/.
+            has_dll = (
+                sys.platform == "win32"
+                and child.joinpath("bin", "MIOpen.dll").is_file()
+            )
+            if not has_dll and not (
+                lib_dir.is_dir() and any(lib_dir.glob("libMIOpen.so*"))
+            ):
                 continue
         elif kind == "core":
             if not child.name.startswith("_rocm_sdk_core"):
@@ -472,7 +479,13 @@ class Setup:
         self.torch_mode = args.torch_mode
         self.reuse_artifacts = args.reuse_artifacts
         self.auto_yes = args.yes
-        self.rocm_prefix = args.rocm_prefix
+        # Absolute: CMake configures with another cwd, and activate.local is
+        # sourced from anywhere. abspath keeps symlinks such as /opt/rocm.
+        self.rocm_prefix = (
+            os.path.abspath(os.path.expanduser(args.rocm_prefix))
+            if args.rocm_prefix
+            else ""
+        )
         self.gpu_arch_override = args.gpu_arch
         self.torch_index_url = args.torch_index_url
         self.editable_install = args.editable_install
@@ -663,7 +676,7 @@ class Setup:
         for lib_dir in reversed(lib_dirs):
             lines += [
                 'case ":${LD_LIBRARY_PATH:-}:" in',
-                f"    *:{lib_dir}:*) ;;",
+                f"    *:{shlex.quote(lib_dir)}:*) ;;",
                 f"    *) export LD_LIBRARY_PATH={shlex.quote(lib_dir)}"
                 "${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH} ;;",
                 "esac",
@@ -734,8 +747,10 @@ class Setup:
                 ["rocm_agent_enumerator"], capture_output=True, text=True, check=False
             ).stdout
             for line in out.splitlines():
-                if "gfx9" in line:
-                    return line.strip()
+                arch = line.strip()
+                # gfx000 is the CPU agent.
+                if arch.startswith("gfx") and arch != "gfx000":
+                    return arch
         if shutil.which("rocminfo"):
             out = subprocess.run(
                 ["rocminfo"], capture_output=True, text=True, check=False
@@ -939,8 +954,7 @@ class Setup:
         if not self.gpu_arch:
             fail(
                 "ERROR: could not detect a GPU architecture.",
-                "Pass --gpu-arch (e.g. gfx90a, gfx942, gfx950) or --torch-index-url "
-                "to override detection.",
+                "Pass --gpu-arch (e.g. gfx90a, gfx942, gfx950) to override detection.",
             )
         return self.gpu_arch
 
@@ -1054,10 +1068,13 @@ class Setup:
         if not vcvars or not vcvars.is_file():
             fail("Visual Studio 2022 C++ Build Tools and the Windows SDK are required.")
 
+        # `cmd /u` makes `set` write UTF-16LE. Its default is the console code
+        # page, which text=True mis-decodes and which cannot hold every name.
         result = subprocess.run(
-            f'cmd /d /s /c "call "{vcvars}" >nul && set"',
+            f'cmd /d /s /c "call "{vcvars}" >nul && cmd /u /d /c set"',
             capture_output=True,
-            text=True,
+            encoding="utf-16-le",
+            errors="replace",
             check=True,
         )
         env = dict(self.env)
@@ -1228,10 +1245,11 @@ class Setup:
                     "import sysconfig; print(sysconfig.get_path('purelib'))"
                 ).stdout.strip()
                 pth = Path(site_pkgs) / "hipdnn_frontend_dll_path.pth"
+                # !a keeps the line ASCII and a valid literal for any path.
                 pth.write_text(
-                    "import os, sys; _p = r'{0}'; "
+                    "import os, sys; _p = {0!a}; "
                     "sys.__dict__.setdefault('_hipdnn_dll_dirs', [])"
-                    ".append(os.add_dll_directory(_p))\n".format(backend_bin),
+                    ".append(os.add_dll_directory(_p))\n".format(str(backend_bin)),
                     encoding="ascii",
                 )
 
@@ -1304,8 +1322,14 @@ class Setup:
             actions.append("build and install hipDNN and provider plugins from source")
         if not actions:
             return
-        confirm = input(f"This will {' and '.join(actions)}. Continue? [Y/n] ")
-        if confirm.strip().lower() == "n":
+        try:
+            confirm = input(f"This will {' and '.join(actions)}. Continue? [Y/n] ")
+        except EOFError:
+            fail(
+                "ERROR: cannot ask for confirmation because stdin is closed.",
+                "Pass -y to proceed without the prompt.",
+            )
+        if confirm.strip().lower() not in ("", "y", "yes"):
             print("Aborted.")
             sys.exit(0)
 
@@ -1384,6 +1408,12 @@ class Setup:
 
         self.confirm_build()
         self.setup_venv()
+        if self.extra_cmake_args and not self.do_build:
+            print(
+                "WARNING: --cmake-arg is ignored because this run does not build "
+                "hipDNN.",
+                file=sys.stderr,
+            )
         print(f"Torch mode: {self.torch_mode}")
 
         # pyproject.toml intentionally omits torch so pip never replaces the
