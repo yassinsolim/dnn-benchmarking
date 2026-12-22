@@ -260,6 +260,17 @@ def _get_reference_provider(
     return provider
 
 
+def _describe_error(error: BaseException) -> str:
+    """``str(error)``, prefixed with the type name for lookup/type errors.
+
+    ``str(KeyError(2))`` is just ``2``; without the type name such a message
+    does not say what went wrong.
+    """
+    if isinstance(error, (KeyError, IndexError, TypeError, AttributeError)):
+        return f"{type(error).__name__}: {error}"
+    return str(error)
+
+
 def _check_correctness(
     buffer_manager: BufferManager,
     tensor_infos: list,
@@ -277,6 +288,7 @@ def _check_correctness(
     try:
         output_node_types = _output_node_types(graph_json)
         all_passed = True
+        first_failure: Optional[str] = None
         worst_abs_diff = 0.0
         worst_rel_diff = 0.0
         used_rtol = 0.0
@@ -329,6 +341,15 @@ def _check_correctness(
 
             if not result.passed:
                 all_passed = False
+                if first_failure is None:
+                    # Keep the comparator's reason so a FAILED row explains itself.
+                    name = getattr(ti, "name", None)
+                    label = (
+                        f"'{name}' (UID {ti.uid})"
+                        if isinstance(name, str)
+                        else (f"UID {ti.uid}")
+                    )
+                    first_failure = f"Output tensor {label}: {result.message}"
 
             if result.max_abs_diff > worst_abs_diff:
                 worst_abs_diff = result.max_abs_diff
@@ -352,16 +373,26 @@ def _check_correctness(
             atol=used_atol,
             max_abs_diff=worst_abs_diff,
             max_rel_diff=worst_rel_diff,
+            error_message=first_failure,
         )
 
-    except (ValueError, RuntimeError, ExecutionError) as e:
+    except (
+        ValueError,
+        RuntimeError,
+        ExecutionError,
+        KeyError,
+        IndexError,
+        TypeError,
+        AttributeError,
+    ) as e:
+        # Malformed outputs/references must fail this row, not abort the suite.
         rtol, atol = _fallback_tolerance_for_config(config)
         return CorrectnessResult(
             execution_success=True,
             tolerance_match=False,
             rtol=rtol,
             atol=atol,
-            error_message=str(e),
+            error_message=_describe_error(e),
         )
 
 
@@ -412,8 +443,19 @@ def _compute_reference_outputs_once(
                 outputs = ref_provider.compute_reference(graph_json, input_data)
             return outputs, None
         return ref_provider.compute_reference(graph_json, input_data), None
-    except (ImportError, ValueError, RuntimeError, ExecutionError) as e:
-        return None, str(e)
+    except (
+        ImportError,
+        ValueError,
+        RuntimeError,
+        ExecutionError,
+        KeyError,
+        IndexError,
+        TypeError,
+        AttributeError,
+    ) as e:
+        # A malformed graph can trip the lookup errors inside a handler; report
+        # them as this graph's reference error instead of aborting the suite.
+        return None, _describe_error(e)
 
 
 def _pytorch_reference_outputs_from_buffer(
@@ -735,8 +777,17 @@ def run_graph_all_providers(
     ref_provider = _get_reference_provider(config, graph_json)
     try:
         graph_input_data = generate_input_data(tensor_infos, config.seed, graph_json)
-    except (ValueError, RuntimeError, OSError, TypeError, OverflowError) as e:
-        msg = f"Input data generation failed: {e}"
+    except (
+        ValueError,
+        RuntimeError,
+        OSError,
+        TypeError,
+        OverflowError,
+        KeyError,
+        IndexError,
+        AttributeError,
+    ) as e:
+        msg = f"Input data generation failed: {_describe_error(e)}"
         rtol, atol = _fallback_tolerance_for_config(config)
         return GraphResult(
             graph_name=graph_name,
@@ -837,35 +888,32 @@ def run_graph_all_providers(
                         config=config,
                         error_message=str(e),
                     )
-                    pe_result.elapsed_time_ms = t.elapsed_ms
-                    if reporter is not None:
-                        reporter.print_engine_start(engine_name)
-                        reporter.print_engine_result(pe_result)
-                    pe_results.append(pe_result)
-                    continue
 
             if reporter is not None:
                 reporter.print_engine_start(engine_name)
 
-            pe_result = run_single_provider_engine(
-                graph_path=graph_path,
-                graph_json_str=graph_json_str,
-                graph_name=graph_name,
-                tensor_infos=tensor_infos,
-                config=config,
-                handle=engine_handle,
-                provider=engine_name,
-                engine_id=engine_id,
-                plugin_path=engine_plugin_path,
-                reference_outputs=reference_outputs,
-                reference_error=reference_error,
-                input_data=graph_input_data,
-                validation_requested=validation_requested,
-                graph_json=graph_json,
-                analytical_flops=analytical_flops,
-                analytical_flops_partial=analytical_flops_partial,
-                analytical_io_bytes=analytical_io_bytes,
-            )
+            # A failed handle setup already produced this engine's error row.
+            if engine_handle is not None:
+                pe_result = run_single_provider_engine(
+                    graph_path=graph_path,
+                    graph_json_str=graph_json_str,
+                    graph_name=graph_name,
+                    tensor_infos=tensor_infos,
+                    config=config,
+                    handle=engine_handle,
+                    provider=engine_name,
+                    engine_id=engine_id,
+                    plugin_path=engine_plugin_path,
+                    reference_outputs=reference_outputs,
+                    reference_error=reference_error,
+                    input_data=graph_input_data,
+                    validation_requested=validation_requested,
+                    graph_json=graph_json,
+                    analytical_flops=analytical_flops,
+                    analytical_flops_partial=analytical_flops_partial,
+                    analytical_io_bytes=analytical_io_bytes,
+                )
+        # Read after the block: Timer only knows its duration once it has exited.
         pe_result.elapsed_time_ms = t.elapsed_ms
         if engine_plugin_path is not None:
             pe_result.plugin_path = str(engine_plugin_path)
@@ -941,8 +989,17 @@ def run_graph_pytorch_backend(
 
     try:
         graph_input_data = generate_input_data(tensor_infos, config.seed, graph_json)
-    except (ValueError, RuntimeError, OSError, TypeError, OverflowError) as e:
-        msg = f"Input data generation failed: {e}"
+    except (
+        ValueError,
+        RuntimeError,
+        OSError,
+        TypeError,
+        OverflowError,
+        KeyError,
+        IndexError,
+        AttributeError,
+    ) as e:
+        msg = f"Input data generation failed: {_describe_error(e)}"
         return GraphResult(
             graph_name=graph_name,
             graph_path=str(graph_path),
@@ -1127,6 +1184,12 @@ def _run_oracle_pass(
             successful_candidates = [
                 candidate for candidate in eligible_candidates if candidate.succeeded
             ]
+            if not successful_candidates:
+                raise ExecutionError(
+                    f"autotune sweep left no successful candidate to tune with "
+                    f"({len(candidates)} benchmarked, "
+                    f"{len(candidates) - len(eligible_candidates)} excluded by caller)"
+                )
             winner = successful_candidates[0]
 
             # Re-time OOTB after the sweep so both operands share device warmth.
