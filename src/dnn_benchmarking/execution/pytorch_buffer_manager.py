@@ -128,14 +128,19 @@ class PyTorchCudaBufferManager:
         self.load_input_data(generate_input_data(self._tensor_infos, seed))
 
     def zero_outputs(self) -> None:
-        """Zero output tensor buffers."""
+        """Reset output tensors to zero.
+
+        Handlers replace the dict entry with the op's own result, which may be a
+        view of an input. Bind a fresh tensor instead of zeroing in place so
+        that input is never overwritten.
+        """
         for tensor_info in self._tensor_infos:
             if not tensor_info.is_output:
                 continue
 
             tensor = self._tensors.get(tensor_info.uid)
             if tensor is not None:
-                tensor.zero_()
+                self._tensors[tensor_info.uid] = torch.zeros_like(tensor)
 
     def get_tensors(self) -> Dict[int, torch.Tensor]:
         """Get mapping of tensor UIDs to CUDA tensors.

@@ -140,6 +140,10 @@ class TestResolveRocmTool:
         )
         assert _tool_resolver.resolve_rocm_tool("rocprofv3") == "/fallback/rocprofv3"
 
+    def test_empty_rocm_path_means_unset(self, monkeypatch):
+        monkeypatch.setenv("ROCM_PATH", "")
+        assert _tool_resolver._preferred_rocm_root() == "/opt/rocm"
+
     def test_default_rocm_root_is_opt_rocm(self, monkeypatch):
         """When ROCM_PATH isn't set, default to /opt/rocm — the ROCm install
         location on every standard host."""

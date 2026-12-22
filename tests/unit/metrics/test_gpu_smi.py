@@ -118,7 +118,11 @@ def _build_fake_amdsmi(handles=None, raises=None) -> types.ModuleType:
         return {"vram_size": 196608}  # 192 GiB
 
     def amdsmi_get_pcie_info(_h):
-        return {"pcie_metric": {"pcie_speed": 4, "pcie_width": 16}}
+        # pcie_speed is the current transfer rate in MT/s, not the generation.
+        return {
+            "pcie_static": {"pcie_interface_version": 4},
+            "pcie_metric": {"pcie_speed": 16000, "pcie_width": 16},
+        }
 
     mod.amdsmi_get_gpu_asic_info = amdsmi_get_gpu_asic_info
     mod.amdsmi_get_gpu_vram_info = amdsmi_get_gpu_vram_info
@@ -195,11 +199,33 @@ class TestStaticInfo:
         assert info["gpu_hbm_gb"] == pytest.approx(192.0)
         assert info["gpu_pcie_link"] == "gen4 x16"
 
+    def test_fields_amdsmi_cannot_read_stay_none(self):
+        """amdsmi reports a value it cannot read as the string "N/A"."""
+        fake = _build_fake_amdsmi()
+        fake.amdsmi_get_gpu_asic_info = lambda _h: {"num_compute_units": "N/A"}
+        fake.amdsmi_get_gpu_vram_info = lambda _h: {"vram_size": "N/A"}
+        fake.amdsmi_get_pcie_info = lambda _h: {
+            "pcie_static": {"pcie_interface_version": "N/A"},
+            "pcie_metric": {"pcie_speed": "N/A", "pcie_width": "N/A"},
+        }
+        fake.amdsmi_get_gpu_driver_info = lambda _h: {"driver_version": "N/A"}
+        with patch.dict(sys.modules, {"amdsmi": fake}):
+            info = gpu_smi.GpuSmiProbe().static_info()
+        assert set(info.values()) == {None}
+
 
 class TestIsAmdsmiAvailable:
     def test_returns_false_without_module(self):
         with patch.dict(sys.modules, {"amdsmi": None}):
             assert gpu_smi.is_amdsmi_available() is False
+
+    def test_bindings_without_the_native_library(self, tmp_path, monkeypatch):
+        """The real bindings raise KeyError on import without libamd_smi.so."""
+        (tmp_path / "amdsmi.py").write_text("{}['libamd_smi.so']\n")
+        monkeypatch.delitem(sys.modules, "amdsmi", raising=False)
+        monkeypatch.syspath_prepend(str(tmp_path))
+        assert gpu_smi.is_amdsmi_available() is False
+        assert set(gpu_smi.GpuSmiProbe().snapshot().values()) == {None}
 
 
 class TestSessionInjection:

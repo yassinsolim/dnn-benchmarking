@@ -97,7 +97,9 @@ def is_amdsmi_available() -> bool:
         import amdsmi  # noqa: F401
 
         return True
-    except ImportError:
+    except Exception:
+        # Not just ImportError: without libamd_smi.so the bindings raise
+        # KeyError or OSError while importing, depending on the version.
         return False
 
 
@@ -127,6 +129,9 @@ class AmdsmiSession:
             import amdsmi
         except ImportError:
             warn_once("amdsmi", "module not installed; GPU snapshot disabled")
+            return None
+        except Exception as e:
+            warn_once("amdsmi", f"import failed ({e!r}); GPU snapshot disabled")
             return None
         return amdsmi
 
@@ -313,25 +318,34 @@ class GpuSmiProbe:
 
         try:
             asic = amdsmi.amdsmi_get_gpu_asic_info(handle)
-            cus = asic.get("num_of_compute_units") or asic.get("num_compute_units")
-            if cus is not None:
-                info["gpu_compute_units"] = int(cus)
+            cus = _first_available(
+                asic.get("num_of_compute_units"), asic.get("num_compute_units")
+            )
+            info["gpu_compute_units"] = _optional_int(cus)
         except (amdsmi.AmdSmiException, KeyError, TypeError, ValueError) as e:
             warn_once("amdsmi", f"asic_info failed: {e}")
 
         try:
             vram = amdsmi.amdsmi_get_gpu_vram_info(handle)
-            size_mb = vram.get("vram_size") or vram.get("vram_size_mb")
+            size_mb = _optional_float(
+                _first_available(vram.get("vram_size"), vram.get("vram_size_mb"))
+            )
             if size_mb is not None:
-                info["gpu_hbm_gb"] = round(float(size_mb) / 1024.0, 2)
+                info["gpu_hbm_gb"] = round(size_mb / 1024.0, 2)
         except (amdsmi.AmdSmiException, KeyError, TypeError, ValueError) as e:
             warn_once("amdsmi", f"vram_info failed: {e}")
 
         try:
             pcie = amdsmi.amdsmi_get_pcie_info(handle)
+            static = pcie.get("pcie_static") or {}
             metric = pcie.get("pcie_metric") or {}
-            gen = metric.get("pcie_speed") or pcie.get("pcie_speed")
-            width = metric.get("pcie_width") or pcie.get("pcie_lanes")
+            # pcie_speed is a transfer rate in MT/s (16000 for Gen4), not the
+            # generation; that is pcie_interface_version.
+            gen = _first_available(
+                static.get("pcie_interface_version"),
+                pcie.get("pcie_interface_version"),
+            )
+            width = _first_available(metric.get("pcie_width"), pcie.get("pcie_lanes"))
             if gen is not None and width is not None:
                 info["gpu_pcie_link"] = f"gen{gen} x{width}"
         except (amdsmi.AmdSmiException, KeyError, TypeError, ValueError) as e:
@@ -339,8 +353,10 @@ class GpuSmiProbe:
 
         try:
             driver = amdsmi.amdsmi_get_gpu_driver_info(handle)
-            ver = driver.get("driver_version") or driver.get("driver_name")
-            if ver:
+            ver = _first_available(
+                driver.get("driver_version"), driver.get("driver_name")
+            )
+            if ver is not None:
                 info["amdgpu_driver_version"] = str(ver)
         except (
             AttributeError,
