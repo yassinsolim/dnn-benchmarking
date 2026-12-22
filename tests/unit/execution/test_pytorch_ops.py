@@ -363,6 +363,58 @@ class TestPyTorchOpsNewHandlers:
         expected = torch.nn.grad.conv2d_weight(x, (1, 1, 2, 2), dy)
         torch.testing.assert_close(tensors[3], expected)
 
+    @pytest.mark.parametrize("rank", [1, 3])
+    @pytest.mark.parametrize("direction", ["fwd", "bwd", "wrw"])
+    def test_conv_without_stride_attributes_follows_tensor_rank(
+        self, rank: int, direction: str
+    ) -> None:
+        """Omitted stride/dilation/padding default to the convolution's own
+        rank, so a 1-D or 3-D graph does not get 2-D defaults."""
+        torch.manual_seed(0)
+        x = torch.randn(1, 2, *([5] * rank), requires_grad=True)
+        w = torch.randn(3, 2, *([2] * rank), requires_grad=True)
+        dy = torch.randn(1, 3, *([4] * rank))
+        conv = {1: torch.nn.functional.conv1d, 3: torch.nn.functional.conv3d}[rank]
+        y = conv(x, w)
+        dx, dw = torch.autograd.grad(y, (x, w), dy)
+        node_type, inputs, outputs, feed, expected = {
+            "fwd": (
+                "ConvolutionFwdAttributes",
+                {"x_tensor_uid": 1, "w_tensor_uid": 2},
+                {"y_tensor_uid": 3},
+                {1: x.detach(), 2: w.detach()},
+                y.detach(),
+            ),
+            "bwd": (
+                "ConvolutionBwdAttributes",
+                {"dy_tensor_uid": 3, "w_tensor_uid": 2},
+                {"dx_tensor_uid": 1},
+                {3: dy, 2: w.detach()},
+                dx,
+            ),
+            "wrw": (
+                "ConvolutionWrwAttributes",
+                {"x_tensor_uid": 1, "dy_tensor_uid": 3},
+                {"dw_tensor_uid": 2},
+                {1: x.detach(), 3: dy},
+                dw,
+            ),
+        }[direction]
+        graph_json = {
+            "tensors": [
+                {"uid": 1, "dims": list(x.shape)},
+                {"uid": 2, "dims": list(w.shape)},
+                {"uid": 3, "dims": list(dy.shape)},
+            ],
+            "nodes": [{"type": node_type, "inputs": inputs, "outputs": outputs}],
+        }
+        tensors = dict(feed)
+
+        pytorch_ops.execute_graph(graph_json, tensors)
+
+        (out_uid,) = outputs.values()
+        torch.testing.assert_close(tensors[out_uid], expected, rtol=1e-5, atol=1e-5)
+
     def test_grouped_conv_fwd_matches_torch(self) -> None:
         graph_json = {
             "nodes": [
@@ -1111,6 +1163,82 @@ class TestPyTorchOpsNewHandlers:
         torch.testing.assert_close(tensors[2], expected)
         torch.testing.assert_close(tensors[3], indices)
 
+    def test_resample_maxpool_explicit_padding_indices_address_the_input(self) -> None:
+        """Asymmetric padding is applied by hand before pooling; the argmax must
+        still be reported in input coordinates, not padded ones."""
+        x = torch.arange(1, 17, dtype=torch.float32).reshape(1, 1, 4, 4)
+        graph_json = {
+            "tensors": [
+                {"uid": 2, "dims": [1, 1, 2, 2]},
+                {"uid": 3, "dims": [1, 1, 2, 2]},
+            ],
+            "nodes": [
+                {
+                    "type": "ResampleFwdAttributes",
+                    "inputs": {"x_tensor_uid": 1},
+                    "outputs": {"y_tensor_uid": 2, "index_tensor_uid": 3},
+                    "attributes": {
+                        "window": [2, 2],
+                        "stride": [2, 2],
+                        "pre_padding": [1, 1],
+                        "post_padding": [0, 0],
+                        "resample_mode": "MAXPOOL",
+                        "padding_mode": "ZERO_PAD",
+                    },
+                }
+            ],
+        }
+        tensors = {1: x}
+
+        pytorch_ops.execute_graph(graph_json, tensors)
+
+        torch.testing.assert_close(
+            tensors[2], torch.tensor([[[[1.0, 3.0], [9.0, 11.0]]]])
+        )
+        indices = tensors[3].to(torch.int64)
+        assert indices.tolist() == [[[[0, 2], [8, 10]]]]
+        # The defining property: the index selects the pooled value from x.
+        torch.testing.assert_close(
+            x.flatten(2).gather(2, indices.flatten(2)), tensors[2].flatten(2)
+        )
+
+    def test_resample_maxpool_padding_winner_index_stays_inside_the_input(self) -> None:
+        """With ZERO_PAD a padding zero beats an all-negative window. Whatever
+        element stands in for it, the index must still address the input."""
+        x = -torch.arange(1, 6, dtype=torch.float32).reshape(1, 1, 5)
+        graph_json = {
+            "tensors": [
+                {"uid": 2, "dims": [1, 1, 3]},
+                {"uid": 3, "dims": [1, 1, 3]},
+            ],
+            "nodes": [
+                {
+                    "type": "ResampleFwdAttributes",
+                    "inputs": {"x_tensor_uid": 1},
+                    "outputs": {"y_tensor_uid": 2, "index_tensor_uid": 3},
+                    "attributes": {
+                        "window": [3],
+                        "stride": [2],
+                        "pre_padding": [2],
+                        "post_padding": [0],
+                        "resample_mode": "MAXPOOL",
+                        "padding_mode": "ZERO_PAD",
+                    },
+                }
+            ],
+        }
+        tensors = {1: x}
+
+        pytorch_ops.execute_graph(graph_json, tensors)
+
+        # Windows over the padded row [0, 0, -1, -2, -3, -4, -5].
+        torch.testing.assert_close(tensors[2], torch.tensor([[[0.0, -1.0, -3.0]]]))
+        indices = tensors[3].to(torch.int64)
+        assert indices.min().item() >= 0
+        assert indices.max().item() < x.shape[-1]
+        # Windows won by a real element report that element.
+        assert indices[0, 0, 1:].tolist() == [0, 2]
+
     def test_resample_avgpool_asymmetric_exclude_matches_valid_count(self) -> None:
         x = torch.arange(1, 6, dtype=torch.float32).reshape(1, 1, 5)
         graph_json = {
@@ -1519,6 +1647,51 @@ class TestPyTorchOpsNewHandlers:
             v.repeat_interleave(4, dim=-3),
         )
         torch.testing.assert_close(tensors[4], expected, rtol=1e-5, atol=1e-5)
+
+    def test_sdpa_forward_stats_use_the_sliding_window(self) -> None:
+        """``stats`` is the log-sum-exp of the scores the output was built from,
+        so a bounded ``left_bound`` must mask it exactly as it masks ``o``."""
+        torch.manual_seed(11)
+        q = torch.randn(1, 2, 6, 8)
+        k = torch.randn(1, 2, 6, 8)
+        v = torch.randn(1, 2, 6, 8)
+        graph_json = {
+            "tensors": [
+                {"uid": 4, "dims": [1, 2, 6, 8]},
+                {"uid": 5, "dims": [1, 2, 6, 1]},
+            ],
+            "nodes": [
+                {
+                    "type": "SdpaAttributes",
+                    "inputs": {
+                        "q_tensor_uid": 1,
+                        "k_tensor_uid": 2,
+                        "v_tensor_uid": 3,
+                    },
+                    "outputs": {"o_tensor_uid": 4, "stats_tensor_uid": 5},
+                    # left_bound=1 keeps the current token and one before it.
+                    "attributes": {"left_bound": 1},
+                }
+            ],
+        }
+        tensors = {1: q, 2: k, 3: v}
+
+        pytorch_ops.execute_graph(graph_json, tensors)
+
+        row = torch.arange(6).unsqueeze(-1)
+        col = torch.arange(6).unsqueeze(0)
+        keep = (col <= row) & (col > row - 2)
+        scores = (q @ k.transpose(-1, -2)) / (8**0.5)
+        scores = scores.masked_fill(~keep, float("-inf"))
+        torch.testing.assert_close(
+            tensors[4], torch.softmax(scores, dim=-1) @ v, rtol=1e-5, atol=1e-5
+        )
+        torch.testing.assert_close(
+            tensors[5],
+            torch.logsumexp(scores, dim=-1, keepdim=True),
+            rtol=1e-5,
+            atol=1e-5,
+        )
 
 
 class TestPyTorchSdpaBackendSelection:
@@ -2029,6 +2202,60 @@ class TestNodeParamNullAttributes:
         torch.testing.assert_close(tensors[2], torch.zeros(3))
 
 
+class TestPointwiseReluParameters:
+    """relu_fwd honours hipDNN's clip and slope attributes.
+
+    ``y = x`` for ``x >= lower_clip``, ``lower_clip + slope * (x - lower_clip)``
+    below it, and never more than ``upper_clip``.
+    """
+
+    X = [-2.0, -0.5, 0.5, 3.0, 8.0]
+
+    def _run(self, **relu_attrs):
+        graph_json = {
+            "nodes": [
+                {
+                    "type": "PointwiseAttributes",
+                    "inputs": {
+                        "operation": "relu_fwd",
+                        "in_0_tensor_uid": 1,
+                        **relu_attrs,
+                    },
+                    "outputs": {"out_0_tensor_uid": 2},
+                }
+            ]
+        }
+        tensors = {1: torch.tensor(self.X)}
+        pytorch_ops.execute_graph(graph_json, tensors)
+        return tensors[2]
+
+    @pytest.mark.parametrize(
+        "relu_attrs, expected",
+        [
+            ({"relu_lower_clip_slope": 0.1}, [-0.2, -0.05, 0.5, 3.0, 8.0]),
+            (
+                {"relu_lower_clip_slope": 0.1, "relu_upper_clip": 6.0},
+                [-0.2, -0.05, 0.5, 3.0, 6.0],
+            ),
+            ({"relu_lower_clip": 1.0}, [1.0, 1.0, 1.0, 3.0, 8.0]),
+            (
+                {"relu_lower_clip": 1.0, "relu_upper_clip": 6.0},
+                [1.0, 1.0, 1.0, 3.0, 6.0],
+            ),
+            (
+                {"relu_lower_clip": 1.0, "relu_lower_clip_slope": 0.5},
+                [-0.5, 0.25, 0.75, 3.0, 8.0],
+            ),
+        ],
+    )
+    def test_slope_and_clips_are_applied(self, relu_attrs, expected) -> None:
+        torch.testing.assert_close(self._run(**relu_attrs), torch.tensor(expected))
+
+    def test_defaults_are_plain_relu(self) -> None:
+        out = self._run()
+        assert torch.equal(out, torch.nn.functional.relu(torch.tensor(self.X)))
+
+
 class TestPyTorchSdpaPaged:
     """Paged (KV-cache) SDPA support.
 
@@ -2175,6 +2402,20 @@ class TestPyTorchSdpaPaged:
         pytorch_ops.execute_graph(self._graph(), tensors)
 
         assert not torch.allclose(tensors[4], expected, atol=1e-3)
+
+    def test_seq_len_q_longer_than_q_is_rejected(self) -> None:
+        """Lengths that address more queries than Q packs would silently reuse
+        the tail of Q for the last sequence; that is a graph error, not a result."""
+        q, k_pages, v_pages, page_table, _, _ = self._build()
+        tensors = self._tensors(q, k_pages, v_pages, page_table)
+        tensors[7] = torch.tensor(
+            [self.Q_LENS[0], self.Q_LENS[1] + 1], dtype=torch.int32
+        )
+
+        with pytest.raises(
+            UnsupportedGraphError, match="seq_len_q sums to 9 but Q packs only 8"
+        ):
+            pytorch_ops.execute_graph(self._graph(), tensors)
 
     def test_trailing_page_slots_do_not_leak(self) -> None:
         """The last page of a sequence is partly unused. Those slots hold a

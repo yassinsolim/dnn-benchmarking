@@ -288,6 +288,14 @@ def _run_paged_sdpa(
         q_lengths = [int(x) for x in seq_len_q.flatten().tolist()]
         if len(q_lengths) != num_seqs:
             raise ValueError("Paged SDPA seq_len_q/seq_len_kv disagree on num_seqs")
+        # Reading past the packed Q is never valid; slicing would silently
+        # truncate the last sequences instead.
+        total_q = int(q.shape[-2])
+        if sum(q_lengths) > total_q:
+            raise ValueError(
+                f"Paged SDPA seq_len_q sums to {sum(q_lengths)} but Q packs only "
+                f"{total_q} queries"
+            )
     else:
         # No per-sequence Q lengths: the packed Q must divide evenly.
         total_q = int(q.shape[-2])
@@ -360,6 +368,7 @@ def _sdpa_stats(
     is_causal: bool,
     scale: Optional[float],
     rep_k: int,
+    window: Optional[int] = None,
 ) -> torch.Tensor:
     q_float = q.to(dtype=torch.float32)
     k_float = k.to(dtype=torch.float32)
@@ -379,6 +388,11 @@ def _sdpa_stats(
             device=scores.device,
         ).tril()
         scores = scores.masked_fill(~causal, float("-inf"))
+    if window is not None:
+        # Same band the forward output uses (see _call_sdpa).
+        scores = scores + _sliding_window_mask(
+            scores.shape[-2], scores.shape[-1], window, scores.device, scores.dtype
+        )
     return torch.logsumexp(scores, dim=-1, keepdim=True)
 
 
@@ -476,7 +490,7 @@ def compile_sdpa(
             _store_tensor(
                 tensors,
                 stats_uid,
-                _sdpa_stats(q, k, attn_mask, is_causal, scale, rep_k),
+                _sdpa_stats(q, k, attn_mask, is_causal, scale, rep_k, window),
             )
 
     return run
