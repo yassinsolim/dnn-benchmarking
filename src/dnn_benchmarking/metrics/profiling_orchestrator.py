@@ -146,7 +146,32 @@ def build_inner_argv(
     return argv
 
 
-def _subdir(out_dir: Path, graph_path: Path, engine_name: str, source: str) -> Path:
+def _engine_segment(engine_name: str, plugin_path: Optional[Path]) -> str:
+    """Per-engine directory name: ``<engine_name>[-<hash6 of plugin path>]``.
+
+    ``--engine 1,1 --plugin-path A,B`` benchmarks one engine from two plugin
+    builds. Both rows have the same engine name, so without the plugin hash
+    the second run overwrote the first run's artifacts and both JSON rows
+    pointed at the same files. Runs without a plugin path keep the bare name.
+    """
+    segment = _safe_segment(engine_name)
+    if plugin_path is None:
+        return segment
+    try:
+        anchor = str(plugin_path.resolve())
+    except OSError:
+        anchor = str(plugin_path)
+    digest = hashlib.sha256(anchor.encode("utf-8")).hexdigest()[:6]
+    return f"{segment}-{digest}"
+
+
+def _subdir(
+    out_dir: Path,
+    graph_path: Path,
+    engine_name: str,
+    source: str,
+    plugin_path: Optional[Path] = None,
+) -> Path:
     """Per-source output directory:
     ``<out_dir>/<graph_stem>-<hash6>/<engine_name>/<source>/``.
 
@@ -158,17 +183,21 @@ def _subdir(out_dir: Path, graph_path: Path, engine_name: str, source: str) -> P
     The graph segment carries a 6-hex disambiguator (see
     ``_graph_segment``) so same-stem graphs from different directories
     don't collide; engine name is sanitised because a future plugin
-    could return slashes/spaces.
+    could return slashes/spaces, and gains a plugin-path disambiguator
+    when one is set (see ``_engine_segment``).
     """
     graph_dir = out_dir / _graph_segment(graph_path)
-    sub = graph_dir / _safe_segment(engine_name) / _safe_segment(source)
+    sub = graph_dir / _engine_segment(engine_name, plugin_path) / _safe_segment(source)
     sub.mkdir(parents=True, exist_ok=True)
     # Drop a `.source` file at the graph-segment level so
     # `cat conv-7a3f1c/.source` answers "which graph is this?" without
     # the user having to recompute the hash. Idempotent — multiple
     # (engine, source) calls for the same graph overwrite with
-    # identical content.
-    (graph_dir / ".source").write_text(_graph_anchor(graph_path) + "\n")
+    # identical content. UTF-8 explicitly: the locale encoding (cp1252 on
+    # Windows) cannot encode every path and would fail the whole pass.
+    (graph_dir / ".source").write_text(
+        _graph_anchor(graph_path) + "\n", encoding="utf-8"
+    )
     return sub
 
 
@@ -237,6 +266,7 @@ def run_profiling_passes(
                         graph_path,
                         engine_name,
                         f"pmc_{metrics_config.pmc_set}",
+                        plugin_path,
                     ),
                     pmc_set=metrics_config.pmc_set,
                     timeout_s=timeout_s,
@@ -256,6 +286,7 @@ def run_profiling_passes(
                         graph_path,
                         engine_name,
                         f"trace_{metrics_config.emit_trace}",
+                        plugin_path,
                     ),
                     timeout_s=timeout_s,
                 )
@@ -269,7 +300,9 @@ def run_profiling_passes(
             aggregated.update(
                 _perf_mod.run(
                     inner_argv=inner_argv,
-                    out_dir=_subdir(out_dir, graph_path, engine_name, "perf"),
+                    out_dir=_subdir(
+                        out_dir, graph_path, engine_name, "perf", plugin_path
+                    ),
                     timeout_s=timeout_s,
                 )
             )
@@ -282,7 +315,9 @@ def run_profiling_passes(
             aggregated.update(
                 _roofline_mod.run(
                     inner_argv=inner_argv,
-                    out_dir=_subdir(out_dir, graph_path, engine_name, "roofline"),
+                    out_dir=_subdir(
+                        out_dir, graph_path, engine_name, "roofline", plugin_path
+                    ),
                     timeout_s=timeout_s,
                 )
             )

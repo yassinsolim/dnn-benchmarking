@@ -407,24 +407,24 @@ class TestSqlitePathEscaping:
         # Pathological dir name with characters that broke the URI form.
         out_dir = tmp_path / "weird?dir#name%2F"
         out_dir.mkdir()
-        # Pre-populate a minimal-but-valid rocpd db; the test exercises
-        # _parse_rocpd_db's connect call, not the parse contents.
-        db_path = out_dir / "results.db"
-        conn = sqlite3.connect(db_path)
-        try:
-            conn.executescript(
-                """
-                CREATE TABLE rocpd_pmc_event_z (event_id INTEGER, pmc_id INTEGER, value REAL);
-                CREATE TABLE rocpd_kernel_dispatch_z (id INTEGER, kernel_id INTEGER, dispatch_id INTEGER);
-                CREATE TABLE rocpd_info_kernel_symbol_z (id INTEGER, kernel_name TEXT);
-                """
-            )
-            conn.commit()
-        finally:
-            conn.close()
 
         def fake_run(argv, timeout_s=None, **kwargs):
-            # rocprofv3 already "wrote" the db above; just succeed.
+            # A minimal-but-valid rocpd db; the test exercises
+            # _parse_rocpd_db's connect call, not the parse contents.
+            # Written by the fake tool rather than up front: run() clears
+            # leftover dbs before it launches rocprofv3.
+            conn = sqlite3.connect(out_dir / "results.db")
+            try:
+                conn.executescript(
+                    """
+                    CREATE TABLE rocpd_pmc_event_z (event_id INTEGER, pmc_id INTEGER, value REAL);
+                    CREATE TABLE rocpd_kernel_dispatch_z (id INTEGER, kernel_id INTEGER, dispatch_id INTEGER);
+                    CREATE TABLE rocpd_info_kernel_symbol_z (id INTEGER, kernel_name TEXT);
+                    """
+                )
+                conn.commit()
+            finally:
+                conn.close()
             return MagicMock(returncode=0, stdout="", stderr="")
 
         with patch.object(rocprof_pmc, "run_capped", side_effect=fake_run):
@@ -434,3 +434,42 @@ class TestSqlitePathEscaping:
         # The schema lacks info_kernel_symbol rows; we just want the
         # connect+pragma path to succeed without a URI parse error.
         assert "skipped" not in extra["pmc"]
+        assert "warnings" not in extra["pmc"]
+
+
+class TestStaleDatabase:
+    def test_db_of_an_earlier_run_is_not_parsed_as_this_runs(
+        self, tmp_path, monkeypatch
+    ):
+        """The per-(graph, engine) PMC directory is reused across runs.
+        When rocprofv3 exits 0 without writing a db, the counters of the
+        previous run must not be reported as this run's."""
+        monkeypatch.setattr(rocprof_pmc, "detect_arch", lambda: "gfx942")
+        monkeypatch.setattr(
+            rocprof_pmc, "resolve_rocm_tool", lambda name: "/opt/rocm/bin/rocprofv3"
+        )
+        out_dir = tmp_path / "pmc_out"
+        out_dir.mkdir()
+        conn = sqlite3.connect(out_dir / "results.db")
+        try:
+            conn.executescript(
+                """
+                CREATE TABLE rocpd_pmc_event_z (event_id INTEGER, pmc_id INTEGER, value REAL);
+                CREATE TABLE rocpd_info_pmc_z (id INTEGER PRIMARY KEY, name TEXT);
+                INSERT INTO rocpd_info_pmc_z VALUES (1, 'GRBM_GUI_ACTIVE');
+                INSERT INTO rocpd_pmc_event_z VALUES (10, 1, 1000);
+                """
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        proc = MagicMock(returncode=0, stdout="", stderr="")
+        with patch.object(rocprof_pmc, "run_capped", return_value=proc):
+            extra = rocprof_pmc.run(
+                inner_argv=["python"], out_dir=out_dir, pmc_set="basic"
+            )
+        pmc = extra["pmc"]
+        assert "db_path" not in pmc
+        assert "counters" not in pmc
+        assert pmc["warnings"] == ["no .db file found in output directory"]
