@@ -107,6 +107,18 @@ class TestKernelSelectionEnvironment:
         assert any("is set in the environment" in m for m in reporter.messages)
         assert not any("COLD HEURISTIC" in m for m in reporter.messages)
 
+    @pytest.mark.parametrize("value", ["0", "false", "off", ""])
+    def test_a_force_flag_that_is_off_is_not_reported(self, monkeypatch, value) -> None:
+        """hipDNN reads these as "off", so the run does use the heuristic.
+        Announcing benchmarked selection mislabels every number in the table."""
+        from dnn_benchmarking.cli.suite_runner_cli import _apply_tuning_environment
+
+        monkeypatch.setenv("HIPDNN_FORCE_BENCHMARKING", value)
+        reporter = self._reporter()
+        _apply_tuning_environment(self._config(), reporter)
+        assert not any("is set in the environment" in m for m in reporter.messages)
+        assert any("COLD HEURISTIC" in m for m in reporter.messages)
+
     def test_missing_cache_dir_warns_about_the_shared_cache(self, monkeypatch) -> None:
         """The winner cache is keyed by graph content and device -- not by
         checkout, engine or session. Two agents benchmarking the same graphs on
