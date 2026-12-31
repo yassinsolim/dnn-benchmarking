@@ -9,6 +9,7 @@ import torch
 
 from .._common import *  # noqa: F401,F403
 from .._registry import CompiledOp, register_handler
+from ...pytorch_buffer_manager import TORCH_DTYPE_MAP
 
 
 _REDUCTION_MODE_BY_VALUE = {
@@ -74,6 +75,13 @@ def _reduction_dims_for_output(
     )
 
 
+def _declared_dtype(graph_json: Dict[str, Any], uid: int) -> Optional[torch.dtype]:
+    for tensor_json in graph_json.get("tensors", []):
+        if tensor_json.get("uid") == uid:
+            return TORCH_DTYPE_MAP.get(str(tensor_json.get("data_type")).lower())
+    return None
+
+
 @register_handler("ReductionAttributes")
 def compile_reduction(
     node: Dict[str, Any],
@@ -89,15 +97,20 @@ def compile_reduction(
     in_uid = int(in_uid)
     out_uid = int(out_uid)
     out_shape = _tensor_shape(graph_json, out_uid)
+    out_dtype = _declared_dtype(graph_json, out_uid)
     mode = _reduction_mode_name(_node_param(node, "mode", "NOT_SET"))
 
     def run(tensors: Dict[int, torch.Tensor]) -> None:
         x = _tensor(tensors, in_uid, node)
         dims, keepdim = _reduction_dims_for_output(x, out_shape)
 
+        if dims and mode in ("AVG", "NORM2") and not x.is_floating_point():
+            raise ValueError(f"Reduction mode {mode} requires a floating-point input")
+
         # Assume float32 accumulation: promote low-precision floating inputs so
-        # the reduction accumulates in fp32, then cast the result back to the
-        # graph dtype on store. Integer inputs are reduced in their own dtype.
+        # the reduction accumulates in fp32, then cast the result to the output's
+        # declared dtype. Casting to the input dtype instead would overflow a
+        # half -> float sum. Integer inputs are reduced in their own dtype.
         promote = x.is_floating_point() and x.dtype not in (
             torch.float32,
             torch.float64,
@@ -138,7 +151,9 @@ def compile_reduction(
         else:
             raise ValueError(f"Unsupported reduction mode: {mode}")
 
-        if promote:
+        if out_dtype is not None:
+            result = result.to(dtype=out_dtype)
+        elif promote:
             result = result.to(dtype=x.dtype)
 
         _store_planned(tensors, out_uid, result, out_shape)

@@ -1,0 +1,574 @@
+From 3e69b70048ffa0f3cc7c19c1fcb79e2fa6b7f043 Mon Sep 17 00:00:00 2001
+From: Yassin Soliman <108886216+yassinsolim@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 09:30:52 -0600
+Subject: [PATCH 1/2] fix(metrics): count unbounded SDPA masks and flag missing
+ shapes as partial
+
+- Treated -1/null SDPA bounds as unbounded and right_bound 0 as causal, matching the reference handler.
+- Kept page-pool K/V layouts partial: their seqlen axis is the page size.
+- Returned None instead of 0 FLOPs when an output tensor has no dims.
+- Recognised BatchnormInferenceAttributesVarianceExt.
+---
+ .../metrics/analytical/__init__.py            |  1 +
+ .../metrics/analytical/_common.py             |  8 +-
+ .../metrics/analytical/sdpa.py                | 21 +++--
+ .../unit/metrics/test_analytical_unknowns.py  | 93 +++++++++++++++++++
+ 4 files changed, 113 insertions(+), 10 deletions(-)
+ create mode 100644 tests/unit/metrics/test_analytical_unknowns.py
+
+diff --git a/src/dnn_benchmarking/metrics/analytical/__init__.py b/src/dnn_benchmarking/metrics/analytical/__init__.py
+index 0576ea2e..b77a695a 100644
+--- a/src/dnn_benchmarking/metrics/analytical/__init__.py
++++ b/src/dnn_benchmarking/metrics/analytical/__init__.py
+@@ -87,6 +87,7 @@
+     # bwd. BatchnormFwdAttributes / BatchnormBwdAttributes are kept as
+     # aliases for older graph snapshots.
+     "BatchnormInferenceAttributes": batchnorm_inference_flops,
++    "BatchnormInferenceAttributesVarianceExt": batchnorm_inference_flops,
+     "BatchnormAttributes": batchnorm_training_flops,
+     "BatchnormFwdAttributes": batchnorm_training_flops,
+     "BatchnormBackwardAttributes": batchnorm_backward_flops,
+diff --git a/src/dnn_benchmarking/metrics/analytical/_common.py b/src/dnn_benchmarking/metrics/analytical/_common.py
+index b7e8a597..5ddf6a82 100644
+--- a/src/dnn_benchmarking/metrics/analytical/_common.py
++++ b/src/dnn_benchmarking/metrics/analytical/_common.py
+@@ -10,11 +10,11 @@
+ from typing import Any, Dict, Optional
+ 
+ 
+-def tensor_dim_product(tensor: Dict[str, Any]) -> int:
+-    """Return the product of a tensor's dims, or 0 when dims are missing."""
+-    dims = tensor.get("dims") or []
++def tensor_dim_product(tensor: Dict[str, Any]) -> Optional[int]:
++    """Return the product of a tensor's dims, or None when dims are missing."""
++    dims = tensor.get("dims")
+     if not dims:
+-        return 0
++        return None
+     n = 1
+     for d in dims:
+         n *= int(d)
+diff --git a/src/dnn_benchmarking/metrics/analytical/sdpa.py b/src/dnn_benchmarking/metrics/analytical/sdpa.py
+index 6e793449..18fcc1c2 100644
+--- a/src/dnn_benchmarking/metrics/analytical/sdpa.py
++++ b/src/dnn_benchmarking/metrics/analytical/sdpa.py
+@@ -22,8 +22,8 @@ def sdpa_fwd_flops(
+     """FLOPs for SdpaAttributes (forward attention).
+ 
+     Returns None (marking the graph partial) when q/k/v tensor data is
+-    incomplete or a sliding-window mask is present (the bound->window
+-    mapping is not modelled).
++    incomplete, a finite sliding window is present (not modelled), or K/V are
++    a page pool whose shape does not carry the logical sequence length.
+     """
+     inputs = node.get("inputs", {}) or {}
+     q_uid = inputs.get("q_tensor_uid")
+@@ -55,14 +55,23 @@ def sdpa_fwd_flops(
+ 
+     attributes = node.get("attributes", {}) or {}
+ 
+-    # Sliding window not modelled: report unknown rather than a wrong count.
++    # A paged K/V tensor may be laid out as [pages, heads, page_size, dim]; its
++    # seqlen axis is then the page size, not the attended length.
+     if (
+-        attributes.get("left_bound") is not None
+-        or attributes.get("right_bound") is not None
++        inputs.get("page_table_k_tensor_uid") is not None
++        and attributes.get("max_seq_len_kv") != kv_seqlen
+     ):
+         return None
+ 
+-    if attributes.get("causal_mask") is True:
++    # Bounds follow the reference handler: null / -1 is unbounded and
++    # right_bound == 0 alone is a plain causal mask. A finite window is not
++    # modelled: report unknown rather than a wrong count.
++    left_bound = attributes.get("left_bound")
++    right_bound = attributes.get("right_bound")
++    if left_bound not in (None, -1) or right_bound not in (None, -1, 0):
++        return None
++
++    if attributes.get("causal_mask") is True or right_bound == 0:
+         diagonal_alignment = attributes.get("diagonal_alignment", "TOP_LEFT")
+         if diagonal_alignment in ("TOP_LEFT", 0, None):
+             offset = 0
+diff --git a/tests/unit/metrics/test_analytical_unknowns.py b/tests/unit/metrics/test_analytical_unknowns.py
+new file mode 100644
+index 00000000..f780ec1a
+--- /dev/null
++++ b/tests/unit/metrics/test_analytical_unknowns.py
+@@ -0,0 +1,93 @@
++# Copyright © Advanced Micro Devices, Inc., or its affiliates.
++# SPDX-License-Identifier:  MIT
++
++"""Analytical FLOPs: mask bounds, paged K/V, and tensors without a shape."""
++
++import pytest
++
++from dnn_benchmarking.metrics.analytical import compute_flops
++
++SQ = SKV = 16
++HEADS = 2
++DIM = 8
++PER_SCORE = 2 * HEADS * (DIM + DIM)
++DENSE = PER_SCORE * SQ * SKV
++CAUSAL = PER_SCORE * SQ * (SQ + 1) // 2
++
++
++def _sdpa(attributes, k_dims=(1, HEADS, SKV, DIM), paged=False):
++    inputs = {"q_tensor_uid": 1, "k_tensor_uid": 2, "v_tensor_uid": 3}
++    if paged:
++        inputs["page_table_k_tensor_uid"] = 5
++        inputs["page_table_v_tensor_uid"] = 5
++    return {
++        "nodes": [
++            {
++                "type": "SdpaAttributes",
++                "inputs": inputs,
++                "outputs": {"o_tensor_uid": 4},
++                "attributes": attributes,
++            }
++        ],
++        "tensors": [
++            {"uid": 1, "dims": [1, HEADS, SQ, DIM]},
++            {"uid": 2, "dims": list(k_dims)},
++            {"uid": 3, "dims": list(k_dims)},
++            {"uid": 4, "dims": [1, HEADS, SQ, DIM]},
++        ],
++    }
++
++
++@pytest.mark.parametrize(
++    "attributes, expected",
++    [
++        ({"left_bound": -1, "right_bound": -1}, (DENSE, False)),
++        ({"left_bound": -1, "right_bound": 0}, (CAUSAL, False)),
++        ({"left_bound": None, "right_bound": 0}, (CAUSAL, False)),
++        ({"causal_mask": True, "left_bound": -1, "right_bound": -1}, (CAUSAL, False)),
++        # Finite windows are not modelled, even next to the causal boolean.
++        ({"causal_mask": True, "left_bound": 0}, (None, True)),
++        ({"left_bound": -1, "right_bound": 4}, (None, True)),
++    ],
++)
++def test_sdpa_bounds(attributes, expected):
++    assert compute_flops(_sdpa(attributes)) == expected
++
++
++def test_paged_sdpa_counts_logical_kv_length():
++    graph = _sdpa({"max_seq_len_kv": SKV}, paged=True)
++    assert compute_flops(graph) == (DENSE, False)
++
++
++def test_paged_sdpa_page_pool_is_unknown():
++    """K laid out as [pages, heads, page_size, dim] must not count page_size."""
++    graph = _sdpa(
++        {"max_seq_len_kv": SKV, "left_bound": -1, "right_bound": 0},
++        k_dims=(4, HEADS, 4, DIM),
++        paged=True,
++    )
++    assert compute_flops(graph) == (None, True)
++
++
++def _node(node_type, output_key):
++    return {"type": node_type, "inputs": {}, "outputs": {output_key: 1}}
++
++
++@pytest.mark.parametrize(
++    "node",
++    [
++        _node("PointwiseAttributes", "out_0_tensor_uid"),
++        _node("RngAttributes", "out_0_tensor_uid"),
++        _node("BatchnormAttributes", "y_tensor_uid"),
++        _node("SoftmaxAttributes", "y_tensor_uid"),
++    ],
++    ids=lambda node: node["type"],
++)
++def test_output_without_dims_is_partial_not_zero(node):
++    assert compute_flops({"nodes": [node], "tensors": [{"uid": 1}]}) == (None, True)
++
++
++def test_batchnorm_inference_variance_ext_matches_inference():
++    tensors = [{"uid": 1, "dims": [2, 3, 4, 4]}]
++    ext = _node("BatchnormInferenceAttributesVarianceExt", "y_tensor_uid")
++    assert compute_flops({"nodes": [ext], "tensors": tensors}) == (4 * 96, False)
+
+From 544170aa0b303b3ae7f80e528b1fdd4f008a88b9 Mon Sep 17 00:00:00 2001
+From: Yassin Soliman <108886216+yassinsolim@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 09:30:52 -0600
+Subject: [PATCH 2/2] fix(reference): honour declared output dtypes and skip
+ MIOpen on CUDA
+
+- Cast reductions to the declared output dtype, so a half -> float sum no longer overflows.
+- Reported integer AVG/NORM2 reductions as unsupported graphs.
+- Rounded provider outputs to the declared dtype (fp32 inv_rms for half/bf16 RMSNorm).
+- Called miopen_batch_norm only on ROCm builds; is_cuda is also True on NVIDIA.
+---
+ .../pytorch_ops/handlers/batchnorm.py         |  35 +++-
+ .../pytorch_ops/handlers/reduction.py         |  21 +-
+ .../validation/providers/pytorch_provider.py  |  19 +-
+ .../unit/execution/test_pytorch_ops_dtypes.py | 179 ++++++++++++++++++
+ 4 files changed, 236 insertions(+), 18 deletions(-)
+ create mode 100644 tests/unit/execution/test_pytorch_ops_dtypes.py
+
+diff --git a/src/dnn_benchmarking/execution/pytorch_ops/handlers/batchnorm.py b/src/dnn_benchmarking/execution/pytorch_ops/handlers/batchnorm.py
+index e01ab5d6..05c9a32f 100644
+--- a/src/dnn_benchmarking/execution/pytorch_ops/handlers/batchnorm.py
++++ b/src/dnn_benchmarking/execution/pytorch_ops/handlers/batchnorm.py
+@@ -11,6 +11,14 @@
+ from .._common import *  # noqa: F401,F403
+ from .._registry import CompiledOp, register_handler
+ from ....common.exceptions import UnsupportedGraphError
++from ....common.torch_support import is_rocm_build
++
++
++def _bn_param(values: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
++    """Scale/bias in the dtype the GPU batchnorm kernels take: at least fp32."""
++    if not x.is_cuda:
++        return values
++    return values.to(torch.promote_types(x.dtype, torch.float32))
+ 
+ 
+ def _bn_reduce_dims(x: torch.Tensor) -> Tuple[int, ...]:
+@@ -170,13 +178,13 @@ def run(tensors: Dict[int, torch.Tensor]) -> None:
+         epsilon = _scalar_value(tensors, epsilon_uid, node)
+ 
+         # Fused batchnorm forward-training returning (y, save_mean, save_invstd).
+-        # On GPU route through the same MIOpen primitive as the engine under test:
++        # On ROCm route through the same MIOpen primitive as the engine under test:
+         # F.conv2d auto-dispatches conv to MIOpen, but native_batch_norm does NOT,
+-        # so call miopen_batch_norm explicitly (it requires fp32 scale/bias). On CPU
+-        # (unit tests / no HIP) fall back to native_batch_norm with graph-dtype
+-        # params. Both keep x's dtype and return float32 saved stats.
++        # so call miopen_batch_norm explicitly (it requires fp32 scale/bias).
++        # is_cuda is also True on NVIDIA, where MIOpen does not exist: CUDA and CPU
++        # use native_batch_norm. All keep x's dtype and return float32 saved stats.
+         try:
+-            if x.is_cuda:
++            if x.is_cuda and is_rocm_build():
+                 y, mean, inv_variance = torch.ops.aten.miopen_batch_norm(
+                     x,
+                     scale.to(torch.float32),
+@@ -189,7 +197,14 @@ def run(tensors: Dict[int, torch.Tensor]) -> None:
+                 )
+             else:
+                 y, mean, inv_variance = torch.native_batch_norm(
+-                    x, scale, bias, None, None, True, 0.0, epsilon
++                    x,
++                    _bn_param(scale, x),
++                    _bn_param(bias, x),
++                    None,
++                    None,
++                    True,
++                    0.0,
++                    epsilon,
+                 )
+         except RuntimeError as e:
+             # torch's batchnorm primitive defines the dtype combinations the
+@@ -271,12 +286,12 @@ def run(tensors: Dict[int, torch.Tensor]) -> None:
+                 _channel_values(_tensor(tensors, int(inv_uid), node), x), "inv_variance"
+             )
+ 
+-        # Fused batchnorm backward returning (dx, dscale, dbias). On GPU route
++        # Fused batchnorm backward returning (dx, dscale, dbias). On ROCm route
+         # through the same MIOpen primitive as the engine (miopen_batch_norm_backward
+         # needs fp32 weight; arg order is input, grad_output, weight, running_mean,
+-        # running_var, save_mean, save_invstd, epsilon). On CPU fall back to
++        # running_var, save_mean, save_invstd, epsilon). CUDA and CPU use
+         # native_batch_norm_backward.
+-        if x.is_cuda:
++        if x.is_cuda and is_rocm_build():
+             dx, dscale, dbias = torch.ops.aten.miopen_batch_norm_backward(
+                 x, dy, scale.to(torch.float32), None, None, mean, inv_variance, 1e-5
+             )
+@@ -284,7 +299,7 @@ def run(tensors: Dict[int, torch.Tensor]) -> None:
+             dx, dscale, dbias = torch.ops.aten.native_batch_norm_backward(
+                 dy,
+                 x,
+-                scale,
++                _bn_param(scale, x),
+                 None,
+                 None,
+                 mean,
+diff --git a/src/dnn_benchmarking/execution/pytorch_ops/handlers/reduction.py b/src/dnn_benchmarking/execution/pytorch_ops/handlers/reduction.py
+index 80b75754..09545f16 100644
+--- a/src/dnn_benchmarking/execution/pytorch_ops/handlers/reduction.py
++++ b/src/dnn_benchmarking/execution/pytorch_ops/handlers/reduction.py
+@@ -9,6 +9,7 @@
+ 
+ from .._common import *  # noqa: F401,F403
+ from .._registry import CompiledOp, register_handler
++from ...pytorch_buffer_manager import TORCH_DTYPE_MAP
+ 
+ 
+ _REDUCTION_MODE_BY_VALUE = {
+@@ -74,6 +75,13 @@ def _reduction_dims_for_output(
+     )
+ 
+ 
++def _declared_dtype(graph_json: Dict[str, Any], uid: int) -> Optional[torch.dtype]:
++    for tensor_json in graph_json.get("tensors", []):
++        if tensor_json.get("uid") == uid:
++            return TORCH_DTYPE_MAP.get(str(tensor_json.get("data_type")).lower())
++    return None
++
++
+ @register_handler("ReductionAttributes")
+ def compile_reduction(
+     node: Dict[str, Any],
+@@ -89,15 +97,20 @@ def compile_reduction(
+     in_uid = int(in_uid)
+     out_uid = int(out_uid)
+     out_shape = _tensor_shape(graph_json, out_uid)
++    out_dtype = _declared_dtype(graph_json, out_uid)
+     mode = _reduction_mode_name(_node_param(node, "mode", "NOT_SET"))
+ 
+     def run(tensors: Dict[int, torch.Tensor]) -> None:
+         x = _tensor(tensors, in_uid, node)
+         dims, keepdim = _reduction_dims_for_output(x, out_shape)
+ 
++        if dims and mode in ("AVG", "NORM2") and not x.is_floating_point():
++            raise ValueError(f"Reduction mode {mode} requires a floating-point input")
++
+         # Assume float32 accumulation: promote low-precision floating inputs so
+-        # the reduction accumulates in fp32, then cast the result back to the
+-        # graph dtype on store. Integer inputs are reduced in their own dtype.
++        # the reduction accumulates in fp32, then cast the result to the output's
++        # declared dtype. Casting to the input dtype instead would overflow a
++        # half -> float sum. Integer inputs are reduced in their own dtype.
+         promote = x.is_floating_point() and x.dtype not in (
+             torch.float32,
+             torch.float64,
+@@ -138,7 +151,9 @@ def run(tensors: Dict[int, torch.Tensor]) -> None:
+         else:
+             raise ValueError(f"Unsupported reduction mode: {mode}")
+ 
+-        if promote:
++        if out_dtype is not None:
++            result = result.to(dtype=out_dtype)
++        elif promote:
+             result = result.to(dtype=x.dtype)
+ 
+         _store_planned(tensors, out_uid, result, out_shape)
+diff --git a/src/dnn_benchmarking/validation/providers/pytorch_provider.py b/src/dnn_benchmarking/validation/providers/pytorch_provider.py
+index 8580dfdb..587b9e51 100644
+--- a/src/dnn_benchmarking/validation/providers/pytorch_provider.py
++++ b/src/dnn_benchmarking/validation/providers/pytorch_provider.py
+@@ -64,12 +64,21 @@ def _torch_dtype_for_tensor(
+     return getattr(torch, dtype_name)
+ 
+ 
+-def _numpy_output_for_tensor(tensor: Any, graph_dtype: Optional[str]) -> np.ndarray:
++def _numpy_output_for_tensor(
++    torch: Any, tensor: Any, graph_dtype: Optional[str]
++) -> np.ndarray:
++    # Round to the declared storage precision first: handlers may return a wider
++    # tensor (e.g. fp32 RMSNorm inv_rms for a half output), and comparing that
++    # with the engine's rounded buffer would report rounding as engine error.
++    dtype_name = _TORCH_DTYPE_BY_GRAPH_TYPE.get(graph_dtype or "")
++    tensor = tensor.detach().cpu()
++    if dtype_name is not None:
++        tensor = tensor.to(dtype=getattr(torch, dtype_name))
+     # NumPy has no native bfloat16 dtype. Convert BF16 tensors to float32
+     # numeric values rather than returning their uint16 storage encoding.
+-    if graph_dtype == "bfloat16":
+-        return tensor.detach().cpu().to(dtype=tensor.float().dtype).numpy()
+-    return tensor.detach().cpu().numpy()
++    if tensor.dtype == torch.bfloat16:
++        tensor = tensor.float()
++    return tensor.numpy()
+ 
+ 
+ @ReferenceProviderRegistry.register(ReferenceProviderName.PYTORCH.value)
+@@ -202,7 +211,7 @@ def compute_reference(
+                     else None
+                 )
+                 results[uid] = ReferenceOutput(
+-                    data=_numpy_output_for_tensor(tensors[uid], graph_dtype),
++                    data=_numpy_output_for_tensor(torch, tensors[uid], graph_dtype),
+                     tensor_uid=uid,
+                 )
+ 
+diff --git a/tests/unit/execution/test_pytorch_ops_dtypes.py b/tests/unit/execution/test_pytorch_ops_dtypes.py
+new file mode 100644
+index 00000000..f65a4456
+--- /dev/null
++++ b/tests/unit/execution/test_pytorch_ops_dtypes.py
+@@ -0,0 +1,179 @@
++# Copyright © Advanced Micro Devices, Inc., or its affiliates.
++# SPDX-License-Identifier:  MIT
++
++"""Reference-op dtype and device-dispatch behaviour, runnable without a GPU."""
++
++import numpy as np
++import pytest
++
++from dnn_benchmarking.common.exceptions import UnsupportedGraphError
++from dnn_benchmarking.validation import ReferenceProviderRegistry
++
++torch = pytest.importorskip("torch")
++
++from dnn_benchmarking.execution.pytorch_ops import execute_graph  # noqa: E402
++from dnn_benchmarking.execution.pytorch_ops.handlers import batchnorm  # noqa: E402
++
++
++def _reduction(mode, in_type, out_type):
++    return {
++        "nodes": [
++            {
++                "type": "ReductionAttributes",
++                "mode": mode,
++                "inputs": {"in_tensor_uid": 1},
++                "outputs": {"out_tensor_uid": 2},
++            }
++        ],
++        "tensors": [
++            {"uid": 1, "dims": [1, 2], "data_type": in_type},
++            {"uid": 2, "dims": [1, 1], "data_type": out_type},
++        ],
++    }
++
++
++@pytest.mark.parametrize("preallocated", [False, True])
++def test_half_to_float_sum_does_not_overflow(preallocated):
++    tensors = {1: torch.tensor([[60000.0, 60000.0]], dtype=torch.float16)}
++    if preallocated:
++        tensors[2] = torch.empty(1, 1, dtype=torch.float32)
++    execute_graph(_reduction("ADD", "half", "float"), tensors)
++    assert tensors[2].dtype == torch.float32
++    assert tensors[2].item() == 120000.0
++
++
++def test_reduction_keeps_declared_low_precision_output():
++    tensors = {1: torch.tensor([[1.0, 2.0]], dtype=torch.bfloat16)}
++    execute_graph(_reduction("ADD", "bfloat16", "bfloat16"), tensors)
++    assert tensors[2].dtype == torch.bfloat16
++    assert tensors[2].item() == 3.0
++
++
++def test_int32_sum_keeps_declared_dtype():
++    """torch widens integer sums to int64; the graph declares int32."""
++    tensors = {1: torch.tensor([[1, 2]], dtype=torch.int32)}
++    execute_graph(_reduction("ADD", "int32", "int32"), tensors)
++    assert tensors[2].dtype == torch.int32
++    assert tensors[2].item() == 3
++
++
++@pytest.mark.parametrize("mode", ["AVG", "NORM2"])
++def test_integer_mean_and_norm_are_unsupported(mode):
++    tensors = {1: torch.tensor([[1, 2]], dtype=torch.int32)}
++    with pytest.raises(UnsupportedGraphError, match=mode):
++        execute_graph(_reduction(mode, "int32", "int32"), tensors)
++
++
++@pytest.mark.parametrize("dtype", ["half", "bfloat16"])
++def test_provider_rounds_rmsnorm_stat_to_declared_dtype(dtype):
++    graph = {
++        "nodes": [
++            {
++                "type": "RMSNormAttributes",
++                "inputs": {
++                    "x_tensor_uid": 1,
++                    "scale_tensor_uid": 2,
++                    "epsilon_tensor_uid": 3,
++                },
++                "outputs": {"y_tensor_uid": 4, "inv_rms_tensor_uid": 5},
++            }
++        ],
++        "tensors": [
++            {"uid": 1, "dims": [1, 2], "data_type": dtype},
++            {"uid": 2, "dims": [1, 2], "data_type": dtype},
++            {"uid": 3, "dims": [1], "data_type": "float"},
++            {"uid": 4, "dims": [1, 2], "data_type": dtype},
++            {"uid": 5, "dims": [1, 1], "data_type": dtype},
++        ],
++    }
++    inputs = {
++        1: np.array([[1.0, 2.0]], dtype=np.float32),
++        2: np.ones((1, 2), dtype=np.float32),
++        3: np.array([0.0], dtype=np.float32),
++    }
++    provider = ReferenceProviderRegistry.get_provider("pytorch")
++    actual = provider.compute_reference(graph, inputs)[5].data
++
++    torch_dtype = {"half": torch.float16, "bfloat16": torch.bfloat16}[dtype]
++    expected = torch.tensor(2.5).rsqrt().to(torch_dtype).item()
++    assert actual.dtype == (np.float16 if dtype == "half" else np.float32)
++    assert actual.item() == expected
++
++
++class _ReportsCuda(torch.Tensor):
++    """CPU tensor that claims to be on CUDA, to exercise device dispatch."""
++
++    is_cuda = property(lambda self: True)
++
++
++_BN_FORWARD = {
++    "nodes": [
++        {
++            "type": "BatchnormAttributes",
++            "inputs": {
++                "x_tensor_uid": 1,
++                "scale_tensor_uid": 2,
++                "bias_tensor_uid": 3,
++                "epsilon_tensor_uid": 4,
++            },
++            "outputs": {
++                "y_tensor_uid": 5,
++                "mean_tensor_uid": 6,
++                "inv_variance_tensor_uid": 7,
++            },
++        }
++    ]
++}
++_BN_BACKWARD = {
++    "nodes": [
++        {
++            "type": "BatchnormBackwardAttributes",
++            "inputs": {"dy_tensor_uid": 1, "x_tensor_uid": 2, "scale_tensor_uid": 3},
++            "outputs": {
++                "dx_tensor_uid": 5,
++                "dscale_tensor_uid": 6,
++                "dbias_tensor_uid": 7,
++            },
++        }
++    ]
++}
++
++
++def _bn_inputs(graph, dtype=torch.float32):
++    gen = torch.Generator().manual_seed(0)
++    image = lambda: torch.randn(4, 3, 2, 2, generator=gen).to(dtype)  # noqa: E731
++    channel = lambda: torch.randn(3, generator=gen).to(dtype)  # noqa: E731
++    if graph is _BN_FORWARD:
++        return {1: image(), 2: channel(), 3: channel(), 4: torch.tensor([1e-5])}
++    return {1: image(), 2: image(), 3: channel()}
++
++
++@pytest.mark.parametrize("graph", [_BN_FORWARD, _BN_BACKWARD], ids=["fwd", "bwd"])
++def test_batchnorm_on_cuda_build_does_not_call_miopen(graph, monkeypatch):
++    """NVIDIA tensors also report is_cuda, but only ROCm torch has MIOpen."""
++    monkeypatch.setattr(batchnorm, "is_rocm_build", lambda: False, raising=False)
++    expected = _bn_inputs(graph)
++    execute_graph(graph, expected)
++
++    actual = _bn_inputs(graph)
++    x_uid = 1 if graph is _BN_FORWARD else 2
++    actual[x_uid] = actual[x_uid].as_subclass(_ReportsCuda)
++    execute_graph(graph, actual)
++
++    for uid in (5, 6, 7):
++        torch.testing.assert_close(actual[uid].as_subclass(torch.Tensor), expected[uid])
++
++
++def test_batchnorm_on_rocm_build_still_uses_miopen(monkeypatch):
++    calls = []
++
++    def fake_miopen(x, scale, bias, *_args):
++        calls.append((scale.dtype, bias.dtype))
++        return x, torch.zeros(3), torch.ones(3)
++
++    monkeypatch.setattr(batchnorm, "is_rocm_build", lambda: True, raising=False)
++    monkeypatch.setattr(torch.ops.aten, "miopen_batch_norm", fake_miopen)
++    tensors = _bn_inputs(_BN_FORWARD, torch.bfloat16)
++    tensors[1] = tensors[1].as_subclass(_ReportsCuda)
++    execute_graph(_BN_FORWARD, tensors)
++    assert calls == [(torch.float32, torch.float32)]

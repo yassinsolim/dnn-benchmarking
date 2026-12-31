@@ -22,8 +22,8 @@ def sdpa_fwd_flops(
     """FLOPs for SdpaAttributes (forward attention).
 
     Returns None (marking the graph partial) when q/k/v tensor data is
-    incomplete or a sliding-window mask is present (the bound->window
-    mapping is not modelled).
+    incomplete, a finite sliding window is present (not modelled), or K/V are
+    a page pool whose shape does not carry the logical sequence length.
     """
     inputs = node.get("inputs", {}) or {}
     q_uid = inputs.get("q_tensor_uid")
@@ -55,14 +55,23 @@ def sdpa_fwd_flops(
 
     attributes = node.get("attributes", {}) or {}
 
-    # Sliding window not modelled: report unknown rather than a wrong count.
+    # A paged K/V tensor may be laid out as [pages, heads, page_size, dim]; its
+    # seqlen axis is then the page size, not the attended length.
     if (
-        attributes.get("left_bound") is not None
-        or attributes.get("right_bound") is not None
+        inputs.get("page_table_k_tensor_uid") is not None
+        and attributes.get("max_seq_len_kv") != kv_seqlen
     ):
         return None
 
-    if attributes.get("causal_mask") is True:
+    # Bounds follow the reference handler: null / -1 is unbounded and
+    # right_bound == 0 alone is a plain causal mask. A finite window is not
+    # modelled: report unknown rather than a wrong count.
+    left_bound = attributes.get("left_bound")
+    right_bound = attributes.get("right_bound")
+    if left_bound not in (None, -1) or right_bound not in (None, -1, 0):
+        return None
+
+    if attributes.get("causal_mask") is True or right_bound == 0:
         diagonal_alignment = attributes.get("diagonal_alignment", "TOP_LEFT")
         if diagonal_alignment in ("TOP_LEFT", 0, None):
             offset = 0
