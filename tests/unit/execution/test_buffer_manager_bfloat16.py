@@ -622,6 +622,49 @@ class TestPagedInputGeneration:
         before = generate_input_data([table], seed=0)
         assert (before[5] == 0).all()
 
+    def test_key_tensor_uid_zero_still_identifies_the_cache(self) -> None:
+        """UID 0 is a valid tensor UID; treating it as "no K tensor" drops the
+        page geometry and every length collapses to 1."""
+        graph = self._graph()
+        graph["tensors"][0]["uid"] = 0
+        graph["nodes"][0]["inputs"]["k_tensor_uid"] = 0
+        table = self._int_tensor(5, [self.NUM_SEQS, self.BLOCKS_PER_SEQ])
+        lengths = self._int_tensor(8, [self.NUM_SEQS])
+
+        data = generate_input_data([table, lengths], seed=0, graph_json=graph)
+        expected = generate_input_data(
+            [table, lengths], seed=0, graph_json=self._graph()
+        )
+
+        np.testing.assert_array_equal(data[5], expected[5])
+        np.testing.assert_array_equal(data[8], expected[8])
+        assert data[8].max() > 1
+
+    def _graph_with_q(self, total_q):
+        graph = self._graph()
+        graph["tensors"].append({"uid": 1, "name": "Q", "dims": [1, 16, total_q, 128]})
+        return graph
+
+    def test_query_lengths_sum_to_the_packed_query_count(self) -> None:
+        """seq_len_q partitions Q's query axis. One page per sequence would ask
+        for 128 queries from a Q that packs 64."""
+        lengths = self._int_tensor(7, [self.NUM_SEQS])
+        data = generate_input_data([lengths], seed=0, graph_json=self._graph_with_q(64))
+        assert data[7].tolist() == [32, 32]
+        assert data[7].dtype == np.int32
+
+    def test_query_lengths_spread_an_uneven_query_count(self) -> None:
+        lengths = self._int_tensor(7, [self.NUM_SEQS])
+        data = generate_input_data([lengths], seed=0, graph_json=self._graph_with_q(65))
+        assert data[7].tolist() == [33, 32]
+
+    def test_query_lengths_without_a_declared_q_keep_one_page_each(self) -> None:
+        """Without Q's shape there is nothing to partition; the previous
+        one-page-per-sequence lengths stay."""
+        lengths = self._int_tensor(7, [self.NUM_SEQS])
+        data = generate_input_data([lengths], seed=0, graph_json=self._graph())
+        assert data[7].tolist() == [self.PAGE_SIZE] * self.NUM_SEQS
+
     def test_dense_graph_inputs_are_untouched(self) -> None:
         """A graph with no page table must generate exactly what it did before,
         even when the graph is passed."""

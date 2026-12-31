@@ -3,6 +3,8 @@
 
 """Tests for the profiling orchestrator's dispatch and argv build."""
 
+import os
+import subprocess
 import sys
 from pathlib import Path
 from unittest.mock import patch
@@ -233,6 +235,72 @@ class TestPathSanitization:
         # graph_segment / engine_name / source.
         assert "weird_engine_name" in sub.parts
         assert sub.exists()
+
+    def test_subdir_separates_same_engine_from_different_plugin_builds(self, tmp_path):
+        """``--engine 1,1 --plugin-path A,B`` compares one engine across
+        two plugin builds. Both rows carry the same engine name, so the
+        plugin path has to be part of the directory or the second build's
+        artifacts overwrite the first's."""
+        g = tmp_path / "g.json"
+        g.write_text("{}")
+        out = tmp_path / "out"
+        build_a = tmp_path / "build_a"
+        build_b = tmp_path / "build_b"
+
+        sub_a = orch._subdir(out, g, "MIOPEN_ENGINE", "pmc_basic", build_a)
+        sub_b = orch._subdir(out, g, "MIOPEN_ENGINE", "pmc_basic", build_b)
+        again_a = orch._subdir(out, g, "MIOPEN_ENGINE", "pmc_basic", build_a)
+
+        assert sub_a != sub_b
+        assert again_a == sub_a
+        # Still readable: the engine name leads the segment.
+        assert sub_a.parts[-2].startswith("MIOPEN_ENGINE-")
+        assert sub_b.parts[-2].startswith("MIOPEN_ENGINE-")
+
+    def test_subdir_without_plugin_path_keeps_the_bare_engine_name(self, tmp_path):
+        g = tmp_path / "g.json"
+        g.write_text("{}")
+        sub = orch._subdir(tmp_path / "out", g, "MIOPEN_ENGINE", "pmc_basic")
+        assert sub.parts[-2] == "MIOPEN_ENGINE"
+
+    @pytest.mark.skipif(
+        sys.platform != "win32",
+        reason="needs a locale encoding that differs from the filesystem "
+        "encoding; on POSIX a non-UTF-8 locale cannot name the graph file",
+    )
+    def test_subdir_source_file_survives_a_non_utf8_locale(self, tmp_path):
+        """Windows paths are Unicode but the locale encoding is a legacy
+        code page, so writing `.source` in the locale encoding raised
+        UnicodeEncodeError for a graph the code page cannot spell. Runs
+        in a child interpreter because UTF-8 mode is fixed at startup."""
+        graph = tmp_path / "\u56fe.json"
+        graph.write_text("{}", encoding="utf-8")
+        code = (
+            "import sys\n"
+            "from pathlib import Path\n"
+            "from dnn_benchmarking.metrics import profiling_orchestrator as orch\n"
+            "sub = orch._subdir(Path(sys.argv[1]), Path(sys.argv[2]), 'E', 'perf')\n"
+            "sys.stdout.buffer.write(\n"
+            "    (sub.parent.parent / '.source').read_bytes()\n"
+            ")\n"
+        )
+        env = dict(os.environ, PYTHONUTF8="0")
+        env.pop("PYTHONIOENCODING", None)
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-X",
+                "utf8=0",
+                "-c",
+                code,
+                str(tmp_path / "out"),
+                str(graph),
+            ],
+            capture_output=True,
+            env=env,
+        )
+        assert proc.returncode == 0, proc.stderr.decode(errors="replace")
+        assert proc.stdout.decode("utf-8").strip() == str(graph.resolve())
 
 
 class TestDispatch:

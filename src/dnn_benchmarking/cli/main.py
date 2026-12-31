@@ -75,8 +75,21 @@ def _resolve_graphs(args, reporter: Reporter):
     return tmpdirs, files, tarball_source
 
 
+def _keep_stdout_encodable() -> None:
+    """Escape characters the output encoding lacks instead of crashing.
+
+    Graph, tensor and path names are free text. With stdout redirected on
+    Windows the encoding is a legacy code page, and one name outside it would
+    otherwise abort the run with UnicodeEncodeError.
+    """
+    reconfigure = getattr(sys.stdout, "reconfigure", None)
+    if reconfigure is not None:
+        reconfigure(errors="backslashreplace")
+
+
 def main() -> int:
     """CLI entry point."""
+    _keep_stdout_encodable()
     parser = create_parser(suppress_defaults=True)
     args = parser.parse_args()
     try:

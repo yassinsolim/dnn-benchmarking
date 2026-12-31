@@ -192,6 +192,12 @@ dnn-benchmark --graph 'graphs/*.json' --warmup 10 --iters 100
 dnn-benchmark --graph ./graphs/sample_conv_fwd.json --seed 42
 ```
 
+`--graph` takes any number of files, directories, glob patterns and tarballs,
+and may be repeated (`-g a.json -g more/`); each graph runs once even if several
+arguments name it. An argument that names nothing (a mistyped path, or a pattern
+with no match) stops the run with `No graph files found matching: ...` instead
+of being skipped.
+
 ### Running from a Tarball
 
 Pass a tarball directly to `--graph` and all `.json` files inside are extracted
@@ -397,6 +403,11 @@ dnn-benchmark --graph 'graphs/*.json' --autotune --cache-dir /tmp/cache-tuned
 Use `--config` for repeatable benchmark recipes. CLI flags override config
 values, so a recipe can be reused with per-run workload or iteration changes.
 Relative paths in a config file are resolved from that config file's directory.
+On the command line, `--engine` or `--plugin-path` replaces the config's
+`[[engines]]` table when that table sets per-engine `plugin_path` values, since
+those pair with the engine list. Otherwise the two are independent: `--engine`
+keeps a top-level config `plugin_path`, and `--plugin-path` keeps the config's
+engine IDs.
 
 ```bash
 python -m dnn_benchmarking --config sample_configs/basic.toml.example --graph ./graphs/sample_conv_fwd.json

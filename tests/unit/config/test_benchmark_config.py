@@ -313,6 +313,14 @@ class TestValidationConfig:
         with pytest.raises(ValueError, match="atol must be non-negative"):
             ValidationConfig(atol=-1e-8)
 
+    @pytest.mark.parametrize("field", ["rtol", "atol"])
+    @pytest.mark.parametrize("value", [float("nan"), float("inf")])
+    def test_non_finite_tolerance_raises(self, field: str, value: float) -> None:
+        """NaN passed "tolerance < 0" and then failed every comparison; inf
+        made every comparison pass."""
+        with pytest.raises(ValueError, match=f"{field} must be finite"):
+            ValidationConfig(**{field: value})
+
 
 class TestSuiteConfigBackend:
     """SuiteConfig execution backend validation."""

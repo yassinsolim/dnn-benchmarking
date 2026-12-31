@@ -115,12 +115,15 @@ CLI_OPTIONS: tuple[CliOption, ...] = (
     CliOption(
         flags=("--graph", "-g"),
         dest="graph",
+        # extend: a repeated -g adds graphs instead of replacing earlier ones.
+        action="extend",
         nargs="+",
         metavar="PATH",
         help="One or more paths, directories, glob patterns (e.g., 'graphs/*.json'), or "
         "tarballs (.tar, .tar.gz, .tgz) containing JSON graph files. "
         "A directory is searched recursively for .json files. "
-        "Shell expansion (e.g., Workloads/BNorm/*) is accepted directly.",
+        "Shell expansion (e.g., Workloads/BNorm/*) is accepted directly. "
+        "May be repeated.",
         config_key="graphs",
         config_kind=ConfigKind.PATH_LIST,
     ),
@@ -183,8 +186,7 @@ CLI_OPTIONS: tuple[CliOption, ...] = (
             "previous tuned ranking. Give each phase its own empty root."
         ),
         config_key="cache_dir",
-        config_kind=ConfigKind.SCALAR,
-        config_type=str,
+        config_kind=ConfigKind.PATH,
     ),
     CliOption(
         flags=("--engine", "-e"),
@@ -192,7 +194,8 @@ CLI_OPTIONS: tuple[CliOption, ...] = (
         parser_type=_parse_engine_list,
         metavar="IDS",
         help="Engine ID or comma-separated list of IDs to run "
-        "(default: all discovered engines). Examples: -e 1, -e 1,2,3",
+        "(default: all discovered engines). Examples: -e 1, -e 1,2,3. "
+        "A list that starts with a negative ID needs the = form: --engine=-5,7",
     ),
     CliOption(
         flags=("--seed", "-s"),

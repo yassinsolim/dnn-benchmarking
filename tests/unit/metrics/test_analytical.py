@@ -202,6 +202,52 @@ class TestComputeFlops:
         assert flops == (2 * 16 * 16 * 3 * 3 * 16 * 16 * 16) // 4
         assert partial is False
 
+    @pytest.mark.parametrize(
+        "node_type, inputs, outputs",
+        [
+            (
+                "ConvolutionFwdAttributes",
+                {"x_tensor_uid": 1, "w_tensor_uid": 2},
+                {"y_tensor_uid": 3},
+            ),
+            (
+                "ConvolutionBwdAttributes",
+                {"dy_tensor_uid": 3, "w_tensor_uid": 2},
+                {"dx_tensor_uid": 1},
+            ),
+            (
+                "ConvolutionWrwAttributes",
+                {"x_tensor_uid": 1, "dy_tensor_uid": 3},
+                {"dw_tensor_uid": 2},
+            ),
+        ],
+    )
+    def test_depthwise_conv_counts_channels_per_group(self, node_type, inputs, outputs):
+        # hipDNN graphs carry no ``group_count``: grouping is only visible
+        # in the weight shape [K, C/groups, R, S]. A depthwise 3x3 over 64
+        # channels reads one input channel per output channel, so counting
+        # all 64 input channels overstates the work 64x.
+        graph = {
+            "tensors": [
+                {"uid": 1, "dims": [1, 64, 56, 56], "data_type": "float"},  # x / dx
+                {"uid": 2, "dims": [64, 1, 3, 3], "data_type": "float"},  # w / dw
+                {"uid": 3, "dims": [1, 64, 56, 56], "data_type": "float"},  # y / dy
+            ],
+            "nodes": [
+                {
+                    "name": "depthwise",
+                    "type": node_type,
+                    "inputs": inputs,
+                    "outputs": outputs,
+                    "parameters": {"dilation": [1, 1], "stride": [1, 1]},
+                }
+            ],
+        }
+        flops, partial = compute_flops(graph)
+        # 2 * N * (C/groups) * R * S * K * H_out * W_out
+        assert flops == 2 * 1 * 1 * 3 * 3 * 64 * 56 * 56
+        assert partial is False
+
     def test_conv_fwd_with_zero_output_uid(self):
         # Regression: sample_conv_fwd.json uses uid=0 for the output
         # tensor. An ``or`` chain on get() would treat 0 as falsy and
@@ -419,6 +465,28 @@ class TestComputeFlops:
         flops, partial = compute_flops(graph)
         # Reduction work scales with the input size, not the (smaller) output.
         assert flops == 8 * 1024
+        assert partial is False
+
+    def test_reduction_reads_the_input_key_hipdnn_emits(self):
+        # Serialized ReductionAttributes nodes name their input
+        # ``in_tensor_uid`` (see graphs/sample_reduction.json). UID 0 on
+        # top: it is a valid tensor UID and must not read as "missing".
+        graph = {
+            "tensors": [
+                {"uid": 0, "dims": [2, 3, 4], "data_type": "float", "virtual": False},
+                {"uid": 1, "dims": [2, 3, 1], "data_type": "float", "virtual": False},
+            ],
+            "nodes": [
+                {
+                    "name": "red",
+                    "type": "ReductionAttributes",
+                    "inputs": {"in_tensor_uid": 0},
+                    "outputs": {"out_tensor_uid": 1},
+                }
+            ],
+        }
+        flops, partial = compute_flops(graph)
+        assert flops == 2 * 3 * 4
         assert partial is False
 
     def test_unknown_node_type_marks_partial(self):

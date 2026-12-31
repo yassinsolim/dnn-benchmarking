@@ -404,6 +404,48 @@ class TestDiscoveryFailure:
         assert r.correctness.passed is False
         assert result.engine_ids == [7]
 
+    @pytest.mark.parametrize(
+        "error, text",
+        [
+            (KeyError(2), "KeyError: 2"),
+            (
+                IndexError("list index out of range"),
+                "IndexError: list index out of range",
+            ),
+            (
+                AttributeError("'NoneType' object has no attribute 'get'"),
+                "AttributeError: 'NoneType' object has no attribute 'get'",
+            ),
+        ],
+    )
+    def test_input_generation_lookup_error_recorded_as_graph_error(self, error, text):
+        """A malformed graph surfaces as lookup errors too; they fail the graph,
+        named by type because ``str(KeyError(2))`` is only ``2``."""
+        with (
+            patch("dnn_benchmarking.execution.suite_runner.Executor") as mock_exec_cls,
+            patch(
+                "dnn_benchmarking.execution.suite_runner._get_reference_provider",
+                return_value=None,
+            ),
+            patch(
+                "dnn_benchmarking.execution.suite_runner.generate_input_data",
+                side_effect=error,
+            ),
+        ):
+            mock_exec_cls.side_effect = _make_exec_factory(engine_ids=[7])
+
+            result = run_graph_all_providers(
+                graph_path=Path("test.json"),
+                graph_json=_make_graph_json(),
+                tensor_infos=[_make_tensor_info(1)],
+                config=_make_config(),
+                handle=MagicMock(),
+            )
+
+        r = result.results[0]
+        assert r.status == "error"
+        assert r.error_message == f"Input data generation failed: {text}"
+
     @patch("dnn_benchmarking.execution.suite_runner.Executor")
     def test_no_engines_unsupported_error_recorded_as_skipped(self, mock_exec_cls):
         """UnsupportedGraphError during discovery is recorded as skipped."""
@@ -650,6 +692,9 @@ class TestEngineFilter:
         assert "bad plugin" in (result.results[1].error_message or "")
         assert result.results[1].correctness is not None
         assert result.results[1].correctness.execution_success is False
+        # Wall time is measured for the failed setup as well, never a raw clock.
+        assert all(r.elapsed_time_ms is not None for r in result.results)
+        assert all(r.elapsed_time_ms >= 0 for r in result.results)
 
 
 class TestNoRetryOnFailure:
@@ -1104,6 +1149,68 @@ class TestCorrectnessChecking:
         )
         sdpa.assert_called_once()
 
+    def test_reference_lookup_error_is_returned_as_the_reference_error(self) -> None:
+        """Nodes listed consumer-first make the reference read a tensor that
+        does not exist yet. That is this graph's reference error, not a crash."""
+        from dnn_benchmarking.validation.providers.pytorch_provider import (
+            PyTorchReferenceProvider,
+        )
+
+        relu = {
+            "type": "PointwiseAttributes",
+            "inputs": {"operation": "relu_fwd", "in_0_tensor_uid": 2},
+            "outputs": {"out_0_tensor_uid": 3},
+        }
+        neg = {
+            "type": "PointwiseAttributes",
+            "inputs": {"operation": "neg", "in_0_tensor_uid": 1},
+            "outputs": {"out_0_tensor_uid": 2},
+        }
+        tensors = [
+            {"uid": 1, "name": "a", "dims": [2], "data_type": "float"},
+            {"uid": 2, "name": "b", "dims": [2], "data_type": "float", "virtual": True},
+            {"uid": 3, "name": "c", "dims": [2], "data_type": "float"},
+        ]
+        input_data = {1: np.array([1.0, -2.0], dtype=np.float32)}
+
+        ordered, ordered_error = _compute_reference_outputs_once(
+            PyTorchReferenceProvider(),
+            {"name": "g", "nodes": [neg, relu], "tensors": tensors},
+            input_data,
+            _make_config(),
+        )
+        outputs, error = _compute_reference_outputs_once(
+            PyTorchReferenceProvider(),
+            {"name": "g", "nodes": [relu, neg], "tensors": tensors},
+            input_data,
+            _make_config(),
+        )
+
+        assert ordered_error is None
+        np.testing.assert_array_equal(ordered[3].data, [0.0, 2.0])
+        assert outputs is None
+        assert error == "KeyError: 2"
+
+    @pytest.mark.parametrize(
+        "raised",
+        [
+            KeyError(2),
+            IndexError("tuple index out of range"),
+            TypeError("'NoneType' object is not subscriptable"),
+            AttributeError("'list' object has no attribute 'get'"),
+        ],
+    )
+    def test_reference_provider_lookup_errors_do_not_escape(self, raised) -> None:
+        provider = MagicMock()
+        provider.compute_reference.side_effect = raised
+
+        outputs, error = _compute_reference_outputs_once(
+            provider, _make_graph_json(), {}, _make_config()
+        )
+
+        assert outputs is None
+        assert error == f"{type(raised).__name__}: {raised}"
+
     @patch("dnn_benchmarking.execution.pytorch_executor.PyTorchCudaExecutor")
     @patch("dnn_benchmarking.execution.pytorch_buffer_manager.PyTorchCudaBufferManager")
     def test_timed_pytorch_reference_uses_auto_timing(
@@ -1380,6 +1487,73 @@ class TestCheckCorrectnessOutputCount:
         assert result.tolerance_match is True
         assert result.max_abs_diff == 0.0
         bm.get_output_data.assert_not_called()
+
+    def _compare_one_output(self, actual, reference, name="y"):
+        bm = MagicMock()
+        bm.get_output_data.return_value = np.asarray(actual, dtype=np.float32)
+        ti = _make_tensor_info(7, is_output=True)
+        ti.name = name
+        return _check_correctness(
+            buffer_manager=bm,
+            tensor_infos=[ti],
+            graph_json={"nodes": []},
+            ref_outputs={
+                7: ReferenceOutput(
+                    data=np.asarray(reference, dtype=np.float32), tensor_uid=7
+                )
+            },
+            reference_provider_name="pytorch",
+            config=SuiteConfig(validation=ValidationConfig(provider="pytorch")),
+        )
+
+    def test_mismatch_reports_which_output_failed_and_why(self):
+        result = self._compare_one_output([1.0, 2.0], [1.0, 2.5])
+
+        assert result.tolerance_match is False
+        assert result.max_abs_diff == pytest.approx(0.5)
+        assert result.error_message is not None
+        assert result.error_message.startswith("Output tensor 'y' (UID 7): Mismatch")
+
+    def test_non_finite_output_reports_the_reason(self):
+        result = self._compare_one_output([1.0, float("nan")], [1.0, 2.0])
+
+        assert result.tolerance_match is False
+        assert "Output tensor 'y' (UID 7)" in (result.error_message or "")
+        assert "NaN" in result.error_message
+
+    def test_matching_output_has_no_error_message(self):
+        result = self._compare_one_output([1.0, 2.0], [1.0, 2.0])
+
+        assert result.tolerance_match is True
+        assert result.error_message is None
+
+    @pytest.mark.parametrize(
+        "raised",
+        [
+            KeyError(7),
+            IndexError("output 7 has no buffer"),
+            TypeError("unsupported operand"),
+            AttributeError("'NoneType' object has no attribute 'shape'"),
+        ],
+    )
+    def test_lookup_error_while_reading_outputs_fails_the_row(self, raised):
+        bm = MagicMock()
+        bm.get_output_data.side_effect = raised
+
+        result = _check_correctness(
+            buffer_manager=bm,
+            tensor_infos=[_make_tensor_info(7, is_output=True)],
+            graph_json={"nodes": []},
+            ref_outputs={
+                7: ReferenceOutput(data=np.zeros(1, dtype=np.float32), tensor_uid=7)
+            },
+            reference_provider_name="pytorch",
+            config=SuiteConfig(validation=ValidationConfig(provider="pytorch")),
+        )
+
+        assert result.execution_success is True
+        assert result.tolerance_match is False
+        assert result.error_message == f"{type(raised).__name__}: {raised}"
 
 
 class TestHipdnnBufferDevice:
@@ -1658,6 +1832,21 @@ class TestRunGraphPytorchBackend:
         row = result.results[0]
         assert row.status == "error"
         assert "Input data generation failed" in (row.error_message or "")
+
+    @patch("dnn_benchmarking.execution.suite_runner.generate_input_data")
+    def test_input_generation_lookup_error_is_error_row(self, mock_gen):
+        mock_gen.side_effect = KeyError(2)
+
+        result = run_graph_pytorch_backend(
+            graph_path=Path("test.json"),
+            graph_json=_make_graph_json(),
+            tensor_infos=[_make_tensor_info(1)],
+            config=_make_config(),
+        )
+
+        row = result.results[0]
+        assert row.status == "error"
+        assert row.error_message == "Input data generation failed: KeyError: 2"
 
 
 class TestTimedPytorchRowEngineRole:
@@ -2040,6 +2229,25 @@ class TestOraclePass:
         assert r.oracle is None
         assert r.oracle_delta is None
         assert r.oracle_error == "ExecutionError: no candidate succeeded"
+
+    def test_sweep_without_a_successful_candidate_is_reported_as_such(self):
+        """Every candidate failing is a tuning failure with a reason, not an
+        ``IndexError`` from picking a winner out of an empty list."""
+        factory, _ = _make_oracle_exec_factory(
+            candidates=[
+                _make_candidate(succeeded=False, rank=-1, error_message="failed"),
+                _make_candidate(succeeded=False, rank=-1, error_message="failed"),
+            ]
+        )
+        result = self._run(factory)
+
+        r = result.results[0]
+        assert r.status == "success"
+        assert r.oracle is None
+        assert r.oracle_error == (
+            "ExecutionError: autotune sweep left no successful candidate to tune "
+            "with (2 benchmarked, 0 excluded by caller)"
+        )
 
     def test_no_oracle_pass_when_mode_is_off(self):
         factory, instances = _make_oracle_exec_factory()

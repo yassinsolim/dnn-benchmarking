@@ -249,3 +249,143 @@ class TestResolveGraphFilesMulti:
         assert files == []
         assert tmpdirs == []
         assert tarball_source is None
+
+    def test_deduplicates_different_spellings_of_one_path(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Relative, dotted and absolute spellings are one graph, not three."""
+        f = tmp_path / "graph.json"
+        f.write_text(json.dumps({"name": "g", "nodes": [], "tensors": []}))
+        monkeypatch.chdir(tmp_path)
+
+        tmpdirs, files, _ = resolve_graph_files_multi(
+            ["graph.json", "./graph.json", str(f), str(tmp_path)]
+        )
+
+        assert tmpdirs == []
+        assert files == ["graph.json"]
+
+    def test_keeps_same_named_graphs_in_different_directories(
+        self, tmp_path: Path
+    ) -> None:
+        paths = []
+        for sub in ("a", "b"):
+            (tmp_path / sub).mkdir()
+            f = tmp_path / sub / "graph.json"
+            f.write_text(json.dumps({"name": sub, "nodes": [], "tensors": []}))
+            paths.append(str(f))
+
+        _, files, _ = resolve_graph_files_multi(paths)
+
+        assert files == sorted(paths)
+
+
+class TestResolvePathEdgeCases:
+    """Paths that used to be dropped silently, leaving "no graphs found"."""
+
+    def test_directory_name_with_glob_metacharacters(self, tmp_path: Path) -> None:
+        """A directory called "runs[v2]" is a path, not a character class."""
+        root = tmp_path / "runs[v2]"
+        (root / "sub").mkdir(parents=True)
+        graph = json.dumps({"name": "g", "nodes": [], "tensors": []})
+        (root / "a.json").write_text(graph)
+        (root / "sub" / "b.json").write_text(graph)
+        _make_tarball(root / "packed.tar.gz", {"packed.json": graph})
+
+        tmpdirs, files, tarball_source = resolve_graph_files(str(root))
+        try:
+            assert sorted(Path(f).name for f in files) == [
+                "a.json",
+                "b.json",
+                "packed.json",
+            ]
+            assert tarball_source == str(root)
+        finally:
+            for td in tmpdirs:
+                td.cleanup()
+
+    def test_uppercase_json_suffix_single_file(self, tmp_path: Path) -> None:
+        f = tmp_path / "GRAPH.JSON"
+        f.write_text(json.dumps({"name": "g", "nodes": [], "tensors": []}))
+
+        _, files, _ = resolve_graph_files(str(f))
+
+        assert files == [str(f)]
+
+    def test_uppercase_json_suffix_in_directory(self, tmp_path: Path) -> None:
+        graph = json.dumps({"name": "g", "nodes": [], "tensors": []})
+        (tmp_path / "lower.json").write_text(graph)
+        (tmp_path / "UPPER.JSON").write_text(graph)
+        (tmp_path / "notes.txt").write_text("not a graph")
+
+        _, files, _ = resolve_graph_files(str(tmp_path))
+
+        assert sorted(Path(f).name for f in files) == ["UPPER.JSON", "lower.json"]
+
+    def test_uppercase_json_suffix_in_tarball(self, tmp_path: Path) -> None:
+        graph = json.dumps({"name": "g", "nodes": [], "tensors": []})
+        tb = _make_tarball(
+            tmp_path / "graphs.tar.gz",
+            {"lower.json": graph, "dir/UPPER.JSON": graph, "readme.md": "x"},
+        )
+
+        tmpdir, files = extract_tarball(str(tb))
+        try:
+            assert sorted(Path(f).name for f in files) == ["UPPER.JSON", "lower.json"]
+        finally:
+            tmpdir.cleanup()
+
+    def test_existing_file_with_glob_metacharacters(self, tmp_path: Path) -> None:
+        """ "g[1].json" names that file, not the pattern matching "g1.json"."""
+        graph = json.dumps({"name": "g", "nodes": [], "tensors": []})
+        literal = tmp_path / "g[1].json"
+        literal.write_text(graph)
+        (tmp_path / "g1.json").write_text(graph)
+
+        _, files, _ = resolve_graph_files(str(literal))
+
+        assert files == [str(literal)]
+
+    @pytest.mark.parametrize("blank", ["", "   "])
+    def test_blank_argument_is_rejected(
+        self, blank: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """An empty path (unset shell variable) is not "the current directory"."""
+        (tmp_path / "stray.json").write_text("{}")
+        monkeypatch.chdir(tmp_path)
+
+        with pytest.raises(GraphLoadError, match="Graph path is empty"):
+            resolve_graph_files(blank)
+
+
+class TestMissingArgumentAmongSeveral:
+    """One argument resolving to nothing must not be hidden by the others."""
+
+    @pytest.mark.parametrize("missing", ["typo.json", "no_such_dir", "nothing_*.json"])
+    def test_missing_path_or_unmatched_pattern_raises(
+        self, tmp_path: Path, missing: str
+    ) -> None:
+        good = tmp_path / "good.json"
+        good.write_text(json.dumps({"name": "g", "nodes": [], "tensors": []}))
+        bad = str(tmp_path / missing)
+
+        with pytest.raises(GraphLoadError) as exc:
+            resolve_graph_files_multi([str(good), bad])
+
+        assert str(exc.value) == f"No graph files found matching: {bad}"
+
+    def test_existing_non_graph_entries_are_skipped(self, tmp_path: Path) -> None:
+        """A shell-expanded "dir/*" also lists READMEs and empty directories."""
+        good = tmp_path / "good.json"
+        good.write_text(json.dumps({"name": "g", "nodes": [], "tensors": []}))
+        readme = tmp_path / "README.md"
+        readme.write_text("notes")
+        empty_dir = tmp_path / "empty"
+        empty_dir.mkdir()
+
+        tmpdirs, files, _ = resolve_graph_files_multi(
+            [str(readme), str(good), str(empty_dir)]
+        )
+
+        assert tmpdirs == []
+        assert files == [str(good)]

@@ -93,6 +93,11 @@ def run_capped(
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
+        # Profiler output is diagnostic text of unknown encoding. A strict
+        # decode turns one stray byte into UnicodeDecodeError (or, on
+        # Windows, a dead reader thread and stderr=None), which replaces the
+        # tool's real error message with an unrelated one.
+        errors="replace",
         start_new_session=True,
     ) as proc:
         try:

@@ -33,6 +33,7 @@ from typing import Any, Dict, List
 
 from ._artifact_paths import (
     DEFAULT_PROFILING_TIMEOUT_S,
+    clear_stale_artifacts,
     find_first,
     flatten_hostname_dir,
 )
@@ -326,6 +327,7 @@ def run(
     # user sees in the JSON / console doesn't carry the hostname
     # segment for single-host runs.
     out_dir.mkdir(parents=True, exist_ok=True)
+    clear_stale_artifacts(out_dir, "*.db")
     argv = _build_argv(counter_groups, out_dir, inner_argv, rocprofv3_binary)
 
     subprocess_timeout = timeout_s or None

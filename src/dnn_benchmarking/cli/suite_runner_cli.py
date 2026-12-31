@@ -67,6 +67,14 @@ def _run_one_graph(
         result = run_loaded_graph(
             graph_path, graph_json, tensor_infos, config, reporter
         )
+        # Only a graph that reached the runner can have "no engines"; a file
+        # that failed to load is an error and must not be labelled this way,
+        # and neither must a failed discovery or input generation, whose error
+        # row also carries no engine ID.
+        if result.is_no_engine_graph() and not any(
+            r.status == "error" for r in result.results
+        ):
+            reporter.print_no_engines_applicable()
         if len(result.results) == 0:
             return _error_graph_result(
                 graph_path, "No provider/engine combinations matched filters"
@@ -74,6 +82,10 @@ def _run_one_graph(
         return result
     except (GraphLoadError, ExecutionError) as e:
         return _error_graph_result(graph_path, str(e))
+    except Exception as e:
+        # One graph that trips an unforeseen error must cost one error row,
+        # not the results of every graph that ran before it.
+        return _error_graph_result(graph_path, f"Unexpected {type(e).__name__}: {e}")
 
 
 # Match hipDNN's documented truthy values. Notably, "0" leaves a switch off.
@@ -147,6 +159,17 @@ def _print_oracle_comparison(
     reporter.print_oracle_summary(speedups, len(tuned) - len(speedups))
 
 
+def _output_path_problem(output_path: Path) -> Optional[str]:
+    """Return why results cannot be written to ``output_path``, or None."""
+    if output_path.is_dir():
+        return f"--output must be a file, but is a directory: {output_path}"
+    try:
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+    except OSError as e:
+        return f"Cannot create directory for --output {output_path}: {e}"
+    return None
+
+
 def _run_suite_graphs_after_startup(
     graph_paths: List[Path],
     config: SuiteConfig,
@@ -156,6 +179,13 @@ def _run_suite_graphs_after_startup(
 ) -> int:
     """Run loaded-graph callback for each graph and emit suite output."""
     total = len(graph_paths)
+    if output_path is not None:
+        # Fail before benchmarking, not after: an unwritable --output would
+        # otherwise discard the results of the whole run.
+        problem = _output_path_problem(output_path)
+        if problem is not None:
+            reporter.print_error(problem)
+            return 1
     if config.oracle_enabled:
         _print_oracle_warnings(config, reporter)
     reporter.print_running_benchmark(total)
@@ -165,8 +195,6 @@ def _run_suite_graphs_after_startup(
         reporter.print_suite_graph_start(i, total, graph_path.stem)
         reporter.print_newline()
         gr = _run_one_graph(graph_path, config, reporter, run_loaded_graph)
-        if gr.is_no_engine_graph():
-            reporter.print_no_engines_applicable()
         if config.verbose:
             reporter.print_verbose_graph_result(gr, config)
         else:
@@ -194,12 +222,19 @@ def _run_suite_graphs_after_startup(
     reporter.print_suite_footer()
     _print_oracle_comparison(config, graph_results, reporter)
 
+    # A correctness failure (2) outranks a lost results file (1), so a write
+    # error is reported without returning early.
+    write_failed = False
     if output_path is not None:
-        suite_result.save_json(str(output_path))
+        try:
+            suite_result.save_json(str(output_path))
+        except OSError as e:
+            reporter.print_error(f"Cannot write results to {output_path}: {e}")
+            write_failed = True
 
     if suite_result.metadata.fail_combinations > 0:
         return 2
-    if suite_result.metadata.error_combinations > 0:
+    if suite_result.metadata.error_combinations > 0 or write_failed:
         return 1
     return 0
 
@@ -420,8 +455,8 @@ def _apply_tuning_environment(config: SuiteConfig, reporter) -> None:
     # Not requested. A leaked value from another shell or test would silently
     # change the path, so report what is actually in effect rather than what
     # was asked for.
-    leaked = os.environ.get("HIPDNN_FORCE_BENCHMARKING")
-    if leaked:
+    leaked = os.environ.get("HIPDNN_FORCE_BENCHMARKING", "")
+    if leaked.strip().lower() in _TRUTHY_ENV:
         reporter.print_warning(
             f"HIPDNN_FORCE_BENCHMARKING={leaked} is set in the environment but "
             "--autotune was not passed; kernel selection is NOT the default "

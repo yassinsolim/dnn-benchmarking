@@ -7,6 +7,7 @@ import json
 import importlib
 import io
 import os
+import subprocess
 import sys
 import tempfile
 from pathlib import Path
@@ -51,6 +52,12 @@ class TestParserGlobAndFilters:
         args = parser.parse_args(["--graph", "graphs/*.json"])
         assert isinstance(args.graph, list)
         assert args.graph == ["graphs/*.json"]
+
+    def test_repeated_graph_flag_keeps_every_path(self) -> None:
+        """A second -g used to replace the first, dropping its graphs silently."""
+        parser = create_parser()
+        args = parser.parse_args(["-g", "a.json", "b.json", "--graph", "c.json"])
+        assert args.graph == ["a.json", "b.json", "c.json"]
 
     def test_engine_flag_stores_single_id_as_list(self) -> None:
         """--engine ID stores a one-element list."""
@@ -465,6 +472,56 @@ class TestMainRouting:
 
         assert result == 1
 
+    def test_missing_graph_among_several_is_an_error(self, tmp_path: Path) -> None:
+        """A mistyped path next to valid ones must stop the run.
+
+        It used to be dropped, so the suite ran and was reported complete with
+        that graph missing.
+        """
+        good = tmp_path / "good.json"
+        good.write_text(json.dumps({"name": "g", "nodes": [], "tensors": []}))
+        missing = tmp_path / "typo.json"
+        output = io.StringIO()
+
+        with (
+            patch("dnn_benchmarking.cli.main.run_suite_cli") as mock_orchestrate,
+            patch.object(MAIN_MODULE, "Reporter", lambda: Reporter(output=output)),
+            patch("sys.argv", ["dnn-benchmark", "-g", str(good), str(missing)]),
+        ):
+            result = MAIN_MODULE.main()
+
+        assert result == 1
+        mock_orchestrate.assert_not_called()
+        assert f"No graph files found matching: {missing}" in output.getvalue()
+
+    def test_graph_name_outside_the_console_code_page_is_reported(self) -> None:
+        """A legacy stdout encoding must not turn an error into a traceback.
+
+        Redirected output on Windows uses the ANSI code page; a graph name
+        outside it used to raise UnicodeEncodeError from the first print.
+        """
+        env = dict(os.environ, PYTHONUTF8="0", PYTHONIOENCODING="cp1252")
+
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-X",
+                "utf8=0",
+                "-m",
+                "dnn_benchmarking",
+                "--graph",
+                "\u0394-missing.json",
+            ],
+            env=env,
+            capture_output=True,
+            timeout=120,
+        )
+
+        assert proc.returncode == 1, proc.stderr.decode("cp1252", "replace")
+        assert b"No graph files found matching" in proc.stdout
+        assert b"-missing.json" in proc.stdout
+        assert b"Traceback" not in proc.stderr
+
 
 class TestRunSuiteWorkflow:
     """Tests for run_suite_benchmark() workflow — graph iteration, exit codes, JSON output."""
@@ -814,6 +871,252 @@ class TestRunSuiteWorkflow:
 
         assert mock_run.call_count == 1
         assert result == 1
+
+    @patch("dnn_benchmarking.cli.hipdnn_suite_runner.run_graph_all_providers")
+    @patch("dnn_benchmarking.reporting.suite_results.collect_environment_info")
+    @patch.dict(sys.modules, {"hipdnn_frontend": _mock_hipdnn()})
+    def test_graph_load_error_reason_is_printed_without_verbose(
+        self, mock_env: MagicMock, mock_run: MagicMock
+    ) -> None:
+        """The default output names the load error instead of "no engines"."""
+        mock_env.return_value = {}
+        output = io.StringIO()
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            bad_file = Path(tmpdir) / "bad_graph.json"
+            bad_file.write_text("{invalid json")
+            result = run_suite_benchmark(
+                graph_paths=[bad_file],
+                config=SuiteConfig(),
+                output_path=None,
+                reporter=Reporter(output=output),
+            )
+
+        assert result == 1
+        mock_run.assert_not_called()
+        assert "Invalid JSON in graph file" in output.getvalue()
+        assert "no engines applicable" not in output.getvalue()
+
+    @pytest.mark.parametrize(
+        "malformed",
+        [
+            [1, 2, 3],
+            {"name": "g", "nodes": [{"outputs": {"y": 1}}], "tensors": [{"uid": 1}]},
+            {"name": "g", "nodes": [{"outputs": {"y": 1}}], "tensors": [{"dims": [1]}]},
+            {"name": "g", "nodes": [{"outputs": {"y": 1}}], "tensors": None},
+            {"name": "g", "nodes": ["conv"], "tensors": []},
+        ],
+    )
+    @patch("dnn_benchmarking.cli.hipdnn_suite_runner.run_graph_all_providers")
+    @patch("dnn_benchmarking.reporting.suite_results.collect_environment_info")
+    @patch.dict(sys.modules, {"hipdnn_frontend": _mock_hipdnn()})
+    def test_malformed_graph_records_error_and_keeps_other_results(
+        self, mock_env: MagicMock, mock_run: MagicMock, malformed: object
+    ) -> None:
+        """A structurally broken graph must not abort the suite.
+
+        These shapes used to raise AttributeError/KeyError/TypeError out of the
+        loader, ending the run with a traceback and no --output file, so the
+        results of every graph benchmarked before it were lost.
+        """
+        mock_env.return_value = {}
+        mock_run.return_value = self._make_graph_result("graph_0")
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            good_paths = self._make_graph_files(Path(tmpdir), 1)
+            bad_file = Path(tmpdir) / "malformed.json"
+            bad_file.write_text(json.dumps(malformed))
+            output_path = Path(tmpdir) / "results.json"
+
+            result = run_suite_benchmark(
+                graph_paths=good_paths + [bad_file],
+                config=SuiteConfig(),
+                output_path=output_path,
+                reporter=Reporter(output=io.StringIO()),
+            )
+            data = json.loads(output_path.read_text())
+
+        assert result == 1
+        assert mock_run.call_count == 1
+        assert [g["graph_name"] for g in data["graphs"]] == ["graph_0", "malformed"]
+        assert data["graphs"][1]["results"][0]["status"] == "error"
+        assert data["metadata"]["pass_combinations"] == 1
+        assert data["metadata"]["error_combinations"] == 1
+
+    @patch("dnn_benchmarking.cli.hipdnn_suite_runner.run_graph_all_providers")
+    @patch("dnn_benchmarking.reporting.suite_results.collect_environment_info")
+    @patch.dict(sys.modules, {"hipdnn_frontend": _mock_hipdnn()})
+    def test_unwritable_output_path_fails_before_benchmarking(
+        self, mock_env: MagicMock, mock_run: MagicMock
+    ) -> None:
+        """A bad --output is reported up front, not after the whole run."""
+        mock_env.return_value = {}
+        mock_run.return_value = self._make_graph_result("graph_0")
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            paths = self._make_graph_files(Path(tmpdir), 1)
+            blocker = Path(tmpdir) / "not_a_dir"
+            blocker.write_text("x")
+
+            for output_path in (Path(tmpdir), blocker / "results.json"):
+                output = io.StringIO()
+                result = run_suite_benchmark(
+                    graph_paths=paths,
+                    config=SuiteConfig(),
+                    output_path=output_path,
+                    reporter=Reporter(output=output),
+                )
+
+                assert result == 1
+                assert "ERROR:" in output.getvalue()
+                assert "--output" in output.getvalue()
+
+        mock_run.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "reason",
+        [
+            "Engine discovery failed: device lost",
+            "Input data generation failed: unsupported data type",
+        ],
+    )
+    @patch("dnn_benchmarking.cli.hipdnn_suite_runner.run_graph_all_providers")
+    @patch("dnn_benchmarking.reporting.suite_results.collect_environment_info")
+    @patch.dict(sys.modules, {"hipdnn_frontend": _mock_hipdnn()})
+    def test_setup_error_is_not_labelled_no_engines(
+        self, mock_env: MagicMock, mock_run: MagicMock, reason: str
+    ) -> None:
+        """A failed discovery is an error; "no engines applicable" hid it."""
+        mock_env.return_value = {}
+        mock_run.return_value = GraphResult(
+            graph_name="graph_0",
+            graph_path="/path/graph_0.json",
+            results=[
+                ProviderEngineResult(
+                    provider="unknown",
+                    engine_id=0,
+                    status="error",
+                    error_message=reason,
+                )
+            ],
+        )
+        output = io.StringIO()
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            result = run_suite_benchmark(
+                graph_paths=self._make_graph_files(Path(tmpdir), 1),
+                config=SuiteConfig(),
+                output_path=None,
+                reporter=Reporter(output=output),
+            )
+
+        assert result == 1
+        assert reason in output.getvalue()
+        assert "no engines applicable" not in output.getvalue()
+
+    @patch("dnn_benchmarking.cli.hipdnn_suite_runner.run_graph_all_providers")
+    @patch("dnn_benchmarking.reporting.suite_results.collect_environment_info")
+    @patch.dict(sys.modules, {"hipdnn_frontend": _mock_hipdnn()})
+    def test_graph_without_engines_is_still_labelled(
+        self, mock_env: MagicMock, mock_run: MagicMock
+    ) -> None:
+        mock_env.return_value = {}
+        mock_run.return_value = GraphResult(
+            graph_name="graph_0",
+            graph_path="/path/graph_0.json",
+            results=[
+                ProviderEngineResult(
+                    provider="unknown",
+                    engine_id=0,
+                    status="skipped",
+                    skip_reason="No applicable engines",
+                )
+            ],
+        )
+        output = io.StringIO()
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            result = run_suite_benchmark(
+                graph_paths=self._make_graph_files(Path(tmpdir), 1),
+                config=SuiteConfig(),
+                output_path=None,
+                reporter=Reporter(output=output),
+            )
+
+        assert result == 0
+        assert "no engines applicable" in output.getvalue()
+
+    @patch("dnn_benchmarking.cli.hipdnn_suite_runner.run_graph_all_providers")
+    @patch("dnn_benchmarking.reporting.suite_results.collect_environment_info")
+    @patch.dict(sys.modules, {"hipdnn_frontend": _mock_hipdnn()})
+    def test_unexpected_exception_costs_one_graph_not_the_run(
+        self, mock_env: MagicMock, mock_run: MagicMock
+    ) -> None:
+        """An unforeseen error in one graph used to abort the suite.
+
+        The traceback ended the run before --output was written, so every
+        result measured before it was lost.
+        """
+        mock_env.return_value = {}
+        mock_run.side_effect = [
+            self._make_graph_result("graph_0"),
+            IndexError("list index out of range"),
+            self._make_graph_result("graph_2"),
+        ]
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            output_path = Path(tmpdir) / "results.json"
+            result = run_suite_benchmark(
+                graph_paths=self._make_graph_files(Path(tmpdir), 3),
+                config=SuiteConfig(),
+                output_path=output_path,
+                reporter=Reporter(output=io.StringIO()),
+            )
+            data = json.loads(output_path.read_text())
+
+        assert result == 1
+        assert [g["graph_name"] for g in data["graphs"]] == [
+            "graph_0",
+            "graph_1",
+            "graph_2",
+        ]
+        failed = data["graphs"][1]["results"][0]
+        assert failed["status"] == "error"
+        assert failed["error_message"] == (
+            "Unexpected IndexError: list index out of range"
+        )
+        assert data["metadata"]["pass_combinations"] == 2
+        assert data["metadata"]["error_combinations"] == 1
+
+    @patch("dnn_benchmarking.reporting.suite_results.collect_environment_info")
+    def test_binding_import_failure_names_the_cause(self, mock_env: MagicMock) -> None:
+        """ "Install the bindings" is the wrong advice when they are installed
+        but a shared library they need cannot be loaded."""
+        mock_env.return_value = {}
+        output = io.StringIO()
+        cause = "libhipdnn_backend.so: cannot open shared object file"
+
+        def _import(name, *args, **kwargs):
+            if name == "hipdnn_frontend":
+                raise ImportError(cause)
+            return real_import(name, *args, **kwargs)
+
+        real_import = __import__
+        with (
+            tempfile.TemporaryDirectory() as tmpdir,
+            patch.dict(sys.modules),
+            patch("builtins.__import__", side_effect=_import),
+        ):
+            sys.modules.pop("hipdnn_frontend", None)
+            result = run_suite_benchmark(
+                graph_paths=self._make_graph_files(Path(tmpdir), 1),
+                config=SuiteConfig(),
+                output_path=None,
+                reporter=Reporter(output=output),
+            )
+
+        assert result == 1
+        assert cause in output.getvalue()
 
 
 class TestPyTorchSdpaBackendCli:

@@ -33,7 +33,11 @@ import subprocess
 from pathlib import Path
 from typing import Any, Dict, List
 
-from ._artifact_paths import DEFAULT_PROFILING_TIMEOUT_S, find_first
+from ._artifact_paths import (
+    DEFAULT_PROFILING_TIMEOUT_S,
+    clear_stale_artifacts,
+    find_first,
+)
 from ._diagnostic import warn_once
 from ._subprocess import run_capped
 from ._tool_resolver import resolve_rocm_tool
@@ -89,6 +93,9 @@ def run(
         return {"roofline": {"skipped": "rocprof-compute binary not found"}}
 
     out_dir.mkdir(parents=True, exist_ok=True)
+    # Every CSV, not just the two named ones: the "no CSV output" diagnostic
+    # below keys on whether the tool wrote any CSV at all.
+    clear_stale_artifacts(out_dir, "*.csv")
     workload_dir = out_dir / "workload"
     argv = _build_argv(workload_dir, inner_argv, binary)
 

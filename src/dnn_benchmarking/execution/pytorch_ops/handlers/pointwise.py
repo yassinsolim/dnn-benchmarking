@@ -29,10 +29,16 @@ def compile_pointwise(node: Dict[str, Any], graph_json: Dict[str, Any]) -> Compi
     if in0_uid is None or out_uid is None:
         raise ValueError(f"Pointwise node missing required tensor UIDs: {node}")
 
-    # Clipping bounds for ReLU6-style clamping. A null attribute means the
-    # bound is not specified; 0.0 is a valid bound and must survive.
-    lower_clip = _node_param(node, "relu_lower_clip", 0.0)
-    upper_clip = _node_param(node, "relu_upper_clip", float("inf"))
+    # ReLU family (plain, leaky, clipped/ReLU6) with the frontend semantics:
+    #   x > upper           -> upper
+    #   lower <= x <= upper -> x
+    #   x < lower           -> lower + slope * (x - lower)
+    # A null attribute means "not specified"; 0.0 is a valid bound and must
+    # survive.
+    lower_clip = float(_node_param(node, "relu_lower_clip", 0.0))
+    upper_clip = float(_node_param(node, "relu_upper_clip", float("inf")))
+    lower_slope = float(_node_param(node, "relu_lower_clip_slope", 0.0))
+    has_upper_clip = upper_clip < 1e30
 
     def run(tensors: Dict[int, torch.Tensor]) -> None:
         in0 = tensors[in0_uid]
@@ -40,12 +46,22 @@ def compile_pointwise(node: Dict[str, Any], graph_json: Dict[str, Any]) -> Compi
 
         # Map operation to PyTorch equivalent
         if operation == "relu_fwd":
-            if upper_clip == float("inf") or upper_clip >= 1e30:
+            if not has_upper_clip and lower_clip == 0.0 and lower_slope == 0.0:
                 # Standard ReLU
                 out = F.relu(in0)
+            elif lower_slope == 0.0:
+                # Clipped ReLU (e.g., ReLU6) and/or a raised lower bound
+                out = torch.clamp(
+                    in0,
+                    min=lower_clip,
+                    max=upper_clip if has_upper_clip else None,
+                )
             else:
-                # Clipped ReLU (e.g., ReLU6)
-                out = torch.clamp(in0, min=lower_clip, max=upper_clip)
+                # Leaky ReLU, optionally clipped above
+                below = (lower_clip + lower_slope * (in0 - lower_clip)).to(in0.dtype)
+                out = torch.where(in0 < lower_clip, below, in0)
+                if has_upper_clip:
+                    out = torch.clamp(out, max=upper_clip)
 
         elif operation == "add":
             if in1 is None:

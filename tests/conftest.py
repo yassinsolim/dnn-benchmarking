@@ -277,7 +277,8 @@ def skip_if_no_gpu(plugin_paths):
 
 
 def _valid_plugin_dir(path: Path) -> bool:
-    return path.is_dir() and any(path.glob("*.so"))
+    # Linux plugins are .so files, Windows plugins .dll files.
+    return path.is_dir() and (any(path.glob("*.so")) or any(path.glob("*.dll")))
 
 
 def _parse_plugin_paths(raw_paths: str) -> List[Path]:
@@ -313,7 +314,7 @@ def _venv_rocm_sdk_plugin_dirs() -> list[Path]:
         if not site_dir.is_dir():
             continue
         dirs.extend(
-            child / "lib" / "hipdnn_plugins" / "engines"
+            child / subdir / "hipdnn_plugins" / "engines"
             for child in site_dir.iterdir()
             # whl-multi-arch ships a single arch-agnostic
             # "_rocm_sdk_libraries"; older per-arch indexes name it
@@ -325,6 +326,8 @@ def _venv_rocm_sdk_plugin_dirs() -> list[Path]:
                 child.name == "_rocm_sdk_libraries"
                 or child.name.startswith("_rocm_sdk_libraries_")
             )
+            # Linux wheels keep the plugins under lib/, Windows wheels under bin/.
+            for subdir in ("lib", "bin")
         )
     return dirs
 
