@@ -118,7 +118,9 @@ def _rmsnorm_layout_from_shapes(
     x = tuple(int(dim) for dim in x_shape)
     scale = tuple(int(dim) for dim in scale_shape)
 
-    if _shape_is_channel_affine(scale, x):
+    # When every spatial dim is 1, [1, C, 1, 1] also matches x over the trailing
+    # dims, which is how hipDNN reads it: normalize over C, not over the 1s.
+    if _shape_is_channel_affine(scale, x) and _numel(x[2:]) != 1:
         broadcast_shape = (1, x[1], *([1] * (len(x) - 2)))
         reduce_dims = tuple(range(2, len(x)))
         return "channel", reduce_dims, broadcast_shape, None
@@ -188,6 +190,7 @@ def compile_layernorm(
     inv_uid = _optional_uid(node, "inv_variance_tensor_uid")
 
     y_shape = _tensor_shape(graph_json, y_uid)
+    y_dtype = _declared_dtype(graph_json, y_uid)
     mean_shape = (
         _tensor_shape(graph_json, int(mean_uid)) if mean_uid is not None else None
     )
@@ -215,10 +218,23 @@ def compile_layernorm(
         # Fused layernorm: a single op returning (y, mean, rstd) so the saved
         # statistics come from the primitive rather than separate hand-rolled
         # mean/variance reductions.
-        out, mean, rstd = torch.ops.aten.native_layer_norm(
-            x, normalized_shape, weight, bias_value, epsilon
+        #
+        # It needs x, scale and bias in one dtype. The CUDA kernel accumulates in
+        # fp32 and returns fp32 statistics for half/bf16 input; the CPU kernel
+        # rounds them to the input dtype, so run it in fp32.
+        dtype = torch.promote_types(
+            x.dtype, torch.promote_types(weight.dtype, bias_value.dtype)
         )
-        _store_planned(tensors, y_uid, out, y_shape)
+        if x.device.type == "cpu":
+            dtype = torch.promote_types(dtype, torch.float32)
+        out, mean, rstd = torch.ops.aten.native_layer_norm(
+            x.to(dtype=dtype),
+            normalized_shape,
+            weight.to(dtype=dtype),
+            bias_value.to(dtype=dtype),
+            epsilon,
+        )
+        _store_planned(tensors, y_uid, out.to(dtype=y_dtype or x.dtype), y_shape)
 
         if mean_uid is not None:
             _store_planned(tensors, int(mean_uid), mean.reshape(stat_shape), mean_shape)
@@ -243,6 +259,7 @@ def compile_rmsnorm(
     inv_uid = _optional_uid(node, "inv_rms_tensor_uid")
 
     y_shape = _tensor_shape(graph_json, y_uid)
+    y_dtype = _declared_dtype(graph_json, y_uid)
     inv_shape = _tensor_shape(graph_json, int(inv_uid)) if inv_uid is not None else None
 
     def run(tensors: Dict[int, torch.Tensor]) -> None:
@@ -263,7 +280,16 @@ def compile_rmsnorm(
             weight = _reshape_affine_for_normalized_shape(
                 scale, normalized_shape, x, "RMSNorm scale"
             )
-            y = F.rms_norm(x, normalized_shape, weight=weight, eps=epsilon)
+            # rms_norm rounds to its input dtype, so run it in fp32 when y is
+            # declared wider, or when a bias is still to be added on CPU. The
+            # timed CUDA path keeps the graph dtype for the biased case.
+            x_in = x
+            if y_dtype not in (None, x.dtype) or (
+                bias_uid is not None and x.device.type == "cpu"
+            ):
+                x_in = x.to(dtype=torch.promote_types(x.dtype, torch.float32))
+                weight = weight.to(dtype=x_in.dtype)
+            y = F.rms_norm(x_in, normalized_shape, weight=weight, eps=epsilon)
             if bias_uid is not None:
                 bias = _tensor(tensors, int(bias_uid), node)
                 y = y + _reshape_affine_for_broadcast(
@@ -283,9 +309,9 @@ def compile_rmsnorm(
                 y_float = y_float + _reshape_affine_for_broadcast(
                     bias, broadcast_shape, x, "RMSNorm bias"
                 )
-            y = y_float.to(dtype=x.dtype)
+            y = y_float
 
-        _store_planned(tensors, y_uid, y, y_shape)
+        _store_planned(tensors, y_uid, y.to(dtype=y_dtype or x.dtype), y_shape)
 
         if inv_uid is not None:
             if inv_rms is None:
@@ -316,9 +342,14 @@ def compile_rmsnorm_backward(
     dbias_uid = _optional_uid(node, "dbias_tensor_uid")
 
     dx_shape = _tensor_shape(graph_json, dx_uid)
+    dx_dtype = _declared_dtype(graph_json, dx_uid)
     dscale_shape = _tensor_shape(graph_json, dscale_uid)
+    dscale_dtype = _declared_dtype(graph_json, dscale_uid)
     dbias_graph_shape = (
         _tensor_shape(graph_json, int(dbias_uid)) if dbias_uid is not None else None
+    )
+    dbias_dtype = (
+        _declared_dtype(graph_json, int(dbias_uid)) if dbias_uid is not None else None
     )
 
     def run(tensors: Dict[int, torch.Tensor]) -> None:
@@ -346,11 +377,11 @@ def compile_rmsnorm_backward(
 
         dx = (
             weighted_dy * inv_rms - x_float * inv_rms.pow(3) * dot / float(elements)
-        ).to(dtype=x.dtype)
+        ).to(dtype=dx_dtype or x.dtype)
         _store_planned(tensors, dx_uid, dx, dx_shape)
 
         dscale = _sum_to_shape(dy * x_float * inv_rms, scale.shape).to(
-            dtype=scale.dtype
+            dtype=dscale_dtype or scale.dtype
         )
         _store_planned(tensors, dscale_uid, dscale, dscale_shape)
 
@@ -363,7 +394,7 @@ def compile_rmsnorm_backward(
             )
             if dbias_shape is None:
                 dbias_shape = tuple(int(dim) for dim in scale.shape)
-            dbias = _sum_to_shape(dy, dbias_shape).to(dtype=scale.dtype)
+            dbias = _sum_to_shape(dy, dbias_shape).to(dtype=dbias_dtype or scale.dtype)
             _store_planned(tensors, int(dbias_uid), dbias, dbias_graph_shape)
 
     return run

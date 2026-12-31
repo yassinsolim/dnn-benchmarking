@@ -53,8 +53,14 @@ def _detect_via_rocminfo() -> Optional[str]:
     if binary is None:
         return None
     try:
+        # A stray non-UTF-8 byte in a device name must not abort detection.
         proc = subprocess.run(
-            [binary], capture_output=True, text=True, timeout=10, check=False
+            [binary],
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=10,
+            check=False,
         )
     except (OSError, subprocess.SubprocessError) as e:
         warn_once("arch", f"rocminfo invocation failed: {e}")
