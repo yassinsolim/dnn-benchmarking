@@ -31,7 +31,7 @@ index 50e8c461..138a97c4 100644
 +++ b/src/dnn_benchmarking/execution/pytorch_buffer_manager.py
 @@ -128,14 +128,19 @@ def fill_inputs_random(self, seed: Optional[int] = None) -> None:
          self.load_input_data(generate_input_data(self._tensor_infos, seed))
- 
+
      def zero_outputs(self) -> None:
 -        """Zero output tensor buffers."""
 +        """Reset output tensors to zero.
@@ -43,12 +43,12 @@ index 50e8c461..138a97c4 100644
          for tensor_info in self._tensor_infos:
              if not tensor_info.is_output:
                  continue
- 
+
              tensor = self._tensors.get(tensor_info.uid)
              if tensor is not None:
 -                tensor.zero_()
 +                self._tensors[tensor_info.uid] = torch.zeros_like(tensor)
- 
+
      def get_tensors(self) -> Dict[int, torch.Tensor]:
          """Get mapping of tensor UIDs to CUDA tensors.
 diff --git a/src/dnn_benchmarking/execution/pytorch_ops/_common.py b/src/dnn_benchmarking/execution/pytorch_ops/_common.py
@@ -57,10 +57,10 @@ index 43dc1a82..02334d29 100644
 +++ b/src/dnn_benchmarking/execution/pytorch_ops/_common.py
 @@ -9,6 +9,7 @@
  import torch
- 
+
  from ...common.exceptions import UnsupportedGraphError
 +from ..pytorch_buffer_manager import TORCH_DTYPE_MAP
- 
+
  __all__ = [
      "_as_tuple",
 @@ -20,6 +21,7 @@
@@ -73,8 +73,8 @@ index 43dc1a82..02334d29 100644
      "_channel_values",
 @@ -133,6 +135,18 @@ def _tensor_shape(graph_json: Dict[str, Any], uid: int) -> Optional[Tuple[int, .
      return None
- 
- 
+
+
 +def _declared_dtype(graph_json: Dict[str, Any], uid: int) -> Optional[torch.dtype]:
 +    """Dtype the graph declares for ``uid``, or None when it declares none.
 +
@@ -91,7 +91,7 @@ index 43dc1a82..02334d29 100644
      tensors: Dict[int, torch.Tensor], uid: int, value: torch.Tensor
  ) -> None:
 @@ -187,10 +201,10 @@ def _channel_values(
- 
+
  def _effective_compute_type(node: Dict[str, Any], graph_json: Dict[str, Any]) -> str:
      """Resolve a node's compute_data_type: node value, else graph-level, else 'float'."""
 -    cdt = node.get("compute_data_type")
@@ -102,8 +102,8 @@ index 43dc1a82..02334d29 100644
 +        if cdt and str(cdt).lower() != "unset":
 +            return str(cdt)
 +    return "float"
- 
- 
+
+
  def _is_float32_compute(node: Dict[str, Any], graph_json: Dict[str, Any]) -> bool:
 diff --git a/src/dnn_benchmarking/execution/pytorch_ops/handlers/matmul.py b/src/dnn_benchmarking/execution/pytorch_ops/handlers/matmul.py
 index 76bb733d..1da4355a 100644
@@ -115,7 +115,7 @@ index 76bb733d..1da4355a 100644
      c_uid = _required_output_uid(node, "c_tensor_uid")
 +    c_shape = _tensor_shape(graph_json, c_uid)
 +    c_dtype = _declared_dtype(graph_json, c_uid)
- 
+
      def run(tensors: Dict[int, torch.Tensor]) -> None:
 -        c = torch.matmul(_tensor(tensors, a_uid, node), _tensor(tensors, b_uid, node))
 -        _store_tensor(tensors, c_uid, c)
@@ -131,7 +131,7 @@ index 76bb733d..1da4355a 100644
 +        if c_dtype is not None:
 +            c = c.to(dtype=c_dtype)
 +        _store_planned(tensors, c_uid, c, c_shape)
- 
+
      return run
 diff --git a/src/dnn_benchmarking/execution/pytorch_ops/handlers/norm.py b/src/dnn_benchmarking/execution/pytorch_ops/handlers/norm.py
 index 038d8ca2..dd3173f2 100644
@@ -140,7 +140,7 @@ index 038d8ca2..dd3173f2 100644
 @@ -118,7 +118,9 @@ def _rmsnorm_layout_from_shapes(
      x = tuple(int(dim) for dim in x_shape)
      scale = tuple(int(dim) for dim in scale_shape)
- 
+
 -    if _shape_is_channel_affine(scale, x):
 +    # When every spatial dim is 1, [1, C, 1, 1] also matches x over the trailing
 +    # dims, which is how hipDNN reads it: normalize over C, not over the 1s.
@@ -150,7 +150,7 @@ index 038d8ca2..dd3173f2 100644
          return "channel", reduce_dims, broadcast_shape, None
 @@ -188,6 +190,7 @@ def compile_layernorm(
      inv_uid = _optional_uid(node, "inv_variance_tensor_uid")
- 
+
      y_shape = _tensor_shape(graph_json, y_uid)
 +    y_dtype = _declared_dtype(graph_json, y_uid)
      mean_shape = (
@@ -179,16 +179,16 @@ index 038d8ca2..dd3173f2 100644
          )
 -        _store_planned(tensors, y_uid, out, y_shape)
 +        _store_planned(tensors, y_uid, out.to(dtype=y_dtype or x.dtype), y_shape)
- 
+
          if mean_uid is not None:
              _store_planned(tensors, int(mean_uid), mean.reshape(stat_shape), mean_shape)
 @@ -243,6 +259,7 @@ def compile_rmsnorm(
      inv_uid = _optional_uid(node, "inv_rms_tensor_uid")
- 
+
      y_shape = _tensor_shape(graph_json, y_uid)
 +    y_dtype = _declared_dtype(graph_json, y_uid)
      inv_shape = _tensor_shape(graph_json, int(inv_uid)) if inv_uid is not None else None
- 
+
      def run(tensors: Dict[int, torch.Tensor]) -> None:
 @@ -263,7 +280,16 @@ def run(tensors: Dict[int, torch.Tensor]) -> None:
              weight = _reshape_affine_for_normalized_shape(
@@ -214,15 +214,15 @@ index 038d8ca2..dd3173f2 100644
                  )
 -            y = y_float.to(dtype=x.dtype)
 +            y = y_float
- 
+
 -        _store_planned(tensors, y_uid, y, y_shape)
 +        _store_planned(tensors, y_uid, y.to(dtype=y_dtype or x.dtype), y_shape)
- 
+
          if inv_uid is not None:
              if inv_rms is None:
 @@ -316,10 +342,15 @@ def compile_rmsnorm_backward(
      dbias_uid = _optional_uid(node, "dbias_tensor_uid")
- 
+
      dx_shape = _tensor_shape(graph_json, dx_uid)
 +    dx_dtype = _declared_dtype(graph_json, dx_uid)
      dscale_shape = _tensor_shape(graph_json, dscale_uid)
@@ -233,23 +233,23 @@ index 038d8ca2..dd3173f2 100644
 +    dbias_dtype = (
 +        _declared_dtype(graph_json, int(dbias_uid)) if dbias_uid is not None else None
 +    )
- 
+
      def run(tensors: Dict[int, torch.Tensor]) -> None:
          dy = _tensor(tensors, dy_uid, node).to(dtype=torch.float32)
 @@ -346,11 +377,11 @@ def run(tensors: Dict[int, torch.Tensor]) -> None:
- 
+
          dx = (
              weighted_dy * inv_rms - x_float * inv_rms.pow(3) * dot / float(elements)
 -        ).to(dtype=x.dtype)
 +        ).to(dtype=dx_dtype or x.dtype)
          _store_planned(tensors, dx_uid, dx, dx_shape)
- 
+
          dscale = _sum_to_shape(dy * x_float * inv_rms, scale.shape).to(
 -            dtype=scale.dtype
 +            dtype=dscale_dtype or scale.dtype
          )
          _store_planned(tensors, dscale_uid, dscale, dscale_shape)
- 
+
 @@ -363,7 +394,7 @@ def run(tensors: Dict[int, torch.Tensor]) -> None:
              )
              if dbias_shape is None:
@@ -257,21 +257,21 @@ index 038d8ca2..dd3173f2 100644
 -            dbias = _sum_to_shape(dy, dbias_shape).to(dtype=scale.dtype)
 +            dbias = _sum_to_shape(dy, dbias_shape).to(dtype=dbias_dtype or scale.dtype)
              _store_planned(tensors, int(dbias_uid), dbias, dbias_graph_shape)
- 
+
      return run
 diff --git a/src/dnn_benchmarking/metrics/_tool_resolver.py b/src/dnn_benchmarking/metrics/_tool_resolver.py
 index da7d2b3b..7902751a 100644
 --- a/src/dnn_benchmarking/metrics/_tool_resolver.py
 +++ b/src/dnn_benchmarking/metrics/_tool_resolver.py
 @@ -46,7 +46,8 @@
- 
- 
+
+
  def _preferred_rocm_root() -> str:
 -    return os.environ.get("ROCM_PATH", "/opt/rocm")
 +    # An empty ROCM_PATH means unset, as in common.rocm_runtime.
 +    return os.environ.get("ROCM_PATH") or "/opt/rocm"
- 
- 
+
+
  def _wheel_rocm_installed() -> bool:
 diff --git a/src/dnn_benchmarking/metrics/gpu_smi.py b/src/dnn_benchmarking/metrics/gpu_smi.py
 index aaf54ecb..b877fadb 100644
@@ -279,15 +279,15 @@ index aaf54ecb..b877fadb 100644
 +++ b/src/dnn_benchmarking/metrics/gpu_smi.py
 @@ -97,7 +97,9 @@ def is_amdsmi_available() -> bool:
          import amdsmi  # noqa: F401
- 
+
          return True
 -    except ImportError:
 +    except Exception:
 +        # Not just ImportError: without libamd_smi.so the bindings raise
 +        # KeyError or OSError while importing, depending on the version.
          return False
- 
- 
+
+
 @@ -128,6 +130,9 @@ def module(self) -> Optional[Any]:
          except ImportError:
              warn_once("amdsmi", "module not installed; GPU snapshot disabled")
@@ -296,10 +296,10 @@ index aaf54ecb..b877fadb 100644
 +            warn_once("amdsmi", f"import failed ({e!r}); GPU snapshot disabled")
 +            return None
          return amdsmi
- 
+
      def handle(self, device_index: int) -> Optional[Any]:
 @@ -313,25 +318,34 @@ def static_info(self) -> Dict[str, Optional[Any]]:
- 
+
          try:
              asic = amdsmi.amdsmi_get_gpu_asic_info(handle)
 -            cus = asic.get("num_of_compute_units") or asic.get("num_compute_units")
@@ -311,7 +311,7 @@ index aaf54ecb..b877fadb 100644
 +            info["gpu_compute_units"] = _optional_int(cus)
          except (amdsmi.AmdSmiException, KeyError, TypeError, ValueError) as e:
              warn_once("amdsmi", f"asic_info failed: {e}")
- 
+
          try:
              vram = amdsmi.amdsmi_get_gpu_vram_info(handle)
 -            size_mb = vram.get("vram_size") or vram.get("vram_size_mb")
@@ -323,7 +323,7 @@ index aaf54ecb..b877fadb 100644
 +                info["gpu_hbm_gb"] = round(size_mb / 1024.0, 2)
          except (amdsmi.AmdSmiException, KeyError, TypeError, ValueError) as e:
              warn_once("amdsmi", f"vram_info failed: {e}")
- 
+
          try:
              pcie = amdsmi.amdsmi_get_pcie_info(handle)
 +            static = pcie.get("pcie_static") or {}
@@ -341,7 +341,7 @@ index aaf54ecb..b877fadb 100644
                  info["gpu_pcie_link"] = f"gen{gen} x{width}"
          except (amdsmi.AmdSmiException, KeyError, TypeError, ValueError) as e:
 @@ -339,8 +353,10 @@ def static_info(self) -> Dict[str, Optional[Any]]:
- 
+
          try:
              driver = amdsmi.amdsmi_get_gpu_driver_info(handle)
 -            ver = driver.get("driver_version") or driver.get("driver_name")
@@ -604,7 +604,7 @@ index cd295a10..bf06be97 100644
 +++ b/tests/unit/metrics/test_gpu_smi.py
 @@ -118,7 +118,11 @@ def amdsmi_get_gpu_vram_info(_h):
          return {"vram_size": 196608}  # 192 GiB
- 
+
      def amdsmi_get_pcie_info(_h):
 -        return {"pcie_metric": {"pcie_speed": 4, "pcie_width": 16}}
 +        # pcie_speed is the current transfer rate in MT/s, not the generation.
@@ -612,13 +612,13 @@ index cd295a10..bf06be97 100644
 +            "pcie_static": {"pcie_interface_version": 4},
 +            "pcie_metric": {"pcie_speed": 16000, "pcie_width": 16},
 +        }
- 
+
      mod.amdsmi_get_gpu_asic_info = amdsmi_get_gpu_asic_info
      mod.amdsmi_get_gpu_vram_info = amdsmi_get_gpu_vram_info
 @@ -195,12 +199,34 @@ def test_populates_cu_hbm_pcie(self):
          assert info["gpu_hbm_gb"] == pytest.approx(192.0)
          assert info["gpu_pcie_link"] == "gen4 x16"
- 
+
 +    def test_fields_amdsmi_cannot_read_stay_none(self):
 +        """amdsmi reports a value it cannot read as the string "N/A"."""
 +        fake = _build_fake_amdsmi()
@@ -633,12 +633,12 @@ index cd295a10..bf06be97 100644
 +            info = gpu_smi.GpuSmiProbe().static_info()
 +        assert set(info.values()) == {None}
 +
- 
+
  class TestIsAmdsmiAvailable:
      def test_returns_false_without_module(self):
          with patch.dict(sys.modules, {"amdsmi": None}):
              assert gpu_smi.is_amdsmi_available() is False
- 
+
 +    def test_bindings_without_the_native_library(self, tmp_path, monkeypatch):
 +        """The real bindings raise KeyError on import without libamd_smi.so."""
 +        (tmp_path / "amdsmi.py").write_text("{}['libamd_smi.so']\n")
@@ -647,7 +647,7 @@ index cd295a10..bf06be97 100644
 +        assert gpu_smi.is_amdsmi_available() is False
 +        assert set(gpu_smi.GpuSmiProbe().snapshot().values()) == {None}
 +
- 
+
  class TestSessionInjection:
      """Exercise the AmdsmiSession DI seam — no sys.modules patching."""
 diff --git a/tests/unit/metrics/test_tool_resolver.py b/tests/unit/metrics/test_tool_resolver.py
@@ -657,7 +657,7 @@ index a75f44c8..29805364 100644
 @@ -140,6 +140,10 @@ def test_skips_rocm_path_when_file_is_not_executable(
          )
          assert _tool_resolver.resolve_rocm_tool("rocprofv3") == "/fallback/rocprofv3"
- 
+
 +    def test_empty_rocm_path_means_unset(self, monkeypatch):
 +        monkeypatch.setenv("ROCM_PATH", "")
 +        assert _tool_resolver._preferred_rocm_root() == "/opt/rocm"
@@ -692,8 +692,8 @@ index 63bf9b62..628423ab 100644
 +++ b/src/dnn_benchmarking/execution/executor.py
 @@ -40,18 +40,26 @@
  }
- 
- 
+
+
 -def _resolve_data_type(hipdnn: Any, type_str: str) -> Optional[Any]:
 +def _is_unset_data_type(type_str: Optional[str]) -> bool:
 +    """True for hipDNN's UNSET type, which its JSON writes as "unset" or null."""
@@ -702,13 +702,13 @@ index 63bf9b62..628423ab 100644
 +
 +def _resolve_data_type(hipdnn: Any, type_str: Optional[str]) -> Optional[Any]:
      """Resolve a data type string to a hipdnn.DataType enum value.
- 
+
      Args:
          hipdnn: The hipdnn_frontend module.
 -        type_str: Data type string from graph JSON (e.g. "FLOAT", "HALF").
 +        type_str: Data type string from graph JSON (e.g. "FLOAT", "HALF"), or
 +            None for a JSON null.
- 
+
      Returns:
          Matching hipdnn.DataType enum value, or None if the string is not
          a recognised data type. Callers should skip configuring the graph
@@ -722,7 +722,7 @@ index 63bf9b62..628423ab 100644
 @@ -153,14 +161,18 @@ def _build_through_operation_graph(self, handle: Any) -> Any:
              if compute_dt is not None:
                  self._graph.set_compute_data_type(compute_dt)
- 
+
 -        # Normalise node compute_data_type: from_json rejects "unset", which
 -        # hipDNN emits when the caller leaves the field unset. Promote to the
 -        # graph-level compute type so the serialised form round-trips cleanly.
@@ -770,17 +770,17 @@ index b877fadb..4b815e9d 100644
 @@ -23,7 +23,8 @@
  fragile import / init / handle-lookup logic in one testable place.
  """
- 
+
 -from typing import Any, Dict, Optional
 +import os
 +from typing import Any, Dict, List, Optional
- 
+
  from ._diagnostic import warn_once
- 
+
 @@ -103,6 +104,46 @@ def is_amdsmi_available() -> bool:
          return False
- 
- 
+
+
 +def _physical_gpu_index(device_index: int) -> Optional[int]:
 +    """Map a GPU index as this process sees it to the host's GPU index.
 +
@@ -823,11 +823,11 @@ index b877fadb..4b815e9d 100644
 +
  class AmdsmiSession:
      """Process-wide amdsmi lifecycle: import, init, processor handles.
- 
+
 @@ -138,9 +179,10 @@ def module(self) -> Optional[Any]:
      def handle(self, device_index: int) -> Optional[Any]:
          """Return the amdsmi processor handle for ``device_index``.
- 
+
 -        Lazily runs ``amdsmi_init`` on first use. Returns ``None`` if
 -        amdsmi is missing, init fails, the handle list is unavailable,
 -        or the device index is out of range.
@@ -841,7 +841,7 @@ index b877fadb..4b815e9d 100644
 @@ -163,15 +205,25 @@ def handle(self, device_index: int) -> Optional[Any]:
              warn_once("amdsmi", f"get_processor_handles failed: {e}")
              return None
- 
+
 -        if not handles or device_index >= len(handles):
 +        physical_index = _physical_gpu_index(device_index)
 +        if physical_index is None:
@@ -861,12 +861,12 @@ index b877fadb..4b815e9d 100644
                  f"({len(handles)} handles)",
              )
              return None
- 
+
 -        self._handles[device_index] = handles[device_index]
 +        self._handles[device_index] = handles[position]
          return self._handles[device_index]
- 
- 
+
+
 diff --git a/tests/unit/execution/test_executor_unset_data_types.py b/tests/unit/execution/test_executor_unset_data_types.py
 new file mode 100644
 index 00000000..02abf1b8
@@ -1061,8 +1061,8 @@ index bf06be97..4572601d 100644
 --- a/tests/unit/metrics/test_gpu_smi.py
 +++ b/tests/unit/metrics/test_gpu_smi.py
 @@ -21,7 +21,11 @@
- 
- 
+
+
  @pytest.fixture(autouse=True)
 -def _reset_warn_state():
 +def _reset_state(monkeypatch):

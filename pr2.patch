@@ -34,8 +34,8 @@ index b7e8a597..5ddf6a82 100644
 +++ b/src/dnn_benchmarking/metrics/analytical/_common.py
 @@ -10,11 +10,11 @@
  from typing import Any, Dict, Optional
- 
- 
+
+
 -def tensor_dim_product(tensor: Dict[str, Any]) -> int:
 -    """Return the product of a tensor's dims, or 0 when dims are missing."""
 -    dims = tensor.get("dims") or []
@@ -54,7 +54,7 @@ index 6e793449..18fcc1c2 100644
 +++ b/src/dnn_benchmarking/metrics/analytical/sdpa.py
 @@ -22,8 +22,8 @@ def sdpa_fwd_flops(
      """FLOPs for SdpaAttributes (forward attention).
- 
+
      Returns None (marking the graph partial) when q/k/v tensor data is
 -    incomplete or a sliding-window mask is present (the bound->window
 -    mapping is not modelled).
@@ -64,9 +64,9 @@ index 6e793449..18fcc1c2 100644
      inputs = node.get("inputs", {}) or {}
      q_uid = inputs.get("q_tensor_uid")
 @@ -55,14 +55,23 @@ def sdpa_fwd_flops(
- 
+
      attributes = node.get("attributes", {}) or {}
- 
+
 -    # Sliding window not modelled: report unknown rather than a wrong count.
 +    # A paged K/V tensor may be laid out as [pages, heads, page_size, dim]; its
 +    # seqlen axis is then the page size, not the attended length.
@@ -77,7 +77,7 @@ index 6e793449..18fcc1c2 100644
 +        and attributes.get("max_seq_len_kv") != kv_seqlen
      ):
          return None
- 
+
 -    if attributes.get("causal_mask") is True:
 +    # Bounds follow the reference handler: null / -1 is unbounded and
 +    # right_bound == 0 alone is a plain causal mask. A finite window is not
@@ -225,12 +225,12 @@ index e01ab5d6..05c9a32f 100644
 +    if not x.is_cuda:
 +        return values
 +    return values.to(torch.promote_types(x.dtype, torch.float32))
- 
- 
+
+
  def _bn_reduce_dims(x: torch.Tensor) -> Tuple[int, ...]:
 @@ -170,13 +178,13 @@ def run(tensors: Dict[int, torch.Tensor]) -> None:
          epsilon = _scalar_value(tensors, epsilon_uid, node)
- 
+
          # Fused batchnorm forward-training returning (y, save_mean, save_invstd).
 -        # On GPU route through the same MIOpen primitive as the engine under test:
 +        # On ROCm route through the same MIOpen primitive as the engine under test:
@@ -266,7 +266,7 @@ index e01ab5d6..05c9a32f 100644
 @@ -271,12 +286,12 @@ def run(tensors: Dict[int, torch.Tensor]) -> None:
                  _channel_values(_tensor(tensors, int(inv_uid), node), x), "inv_variance"
              )
- 
+
 -        # Fused batchnorm backward returning (dx, dscale, dbias). On GPU route
 +        # Fused batchnorm backward returning (dx, dscale, dbias). On ROCm route
          # through the same MIOpen primitive as the engine (miopen_batch_norm_backward
@@ -293,17 +293,17 @@ index 80b75754..09545f16 100644
 --- a/src/dnn_benchmarking/execution/pytorch_ops/handlers/reduction.py
 +++ b/src/dnn_benchmarking/execution/pytorch_ops/handlers/reduction.py
 @@ -9,6 +9,7 @@
- 
+
  from .._common import *  # noqa: F401,F403
  from .._registry import CompiledOp, register_handler
 +from ...pytorch_buffer_manager import TORCH_DTYPE_MAP
- 
- 
+
+
  _REDUCTION_MODE_BY_VALUE = {
 @@ -74,6 +75,13 @@ def _reduction_dims_for_output(
      )
- 
- 
+
+
 +def _declared_dtype(graph_json: Dict[str, Any], uid: int) -> Optional[torch.dtype]:
 +    for tensor_json in graph_json.get("tensors", []):
 +        if tensor_json.get("uid") == uid:
@@ -320,11 +320,11 @@ index 80b75754..09545f16 100644
      out_shape = _tensor_shape(graph_json, out_uid)
 +    out_dtype = _declared_dtype(graph_json, out_uid)
      mode = _reduction_mode_name(_node_param(node, "mode", "NOT_SET"))
- 
+
      def run(tensors: Dict[int, torch.Tensor]) -> None:
          x = _tensor(tensors, in_uid, node)
          dims, keepdim = _reduction_dims_for_output(x, out_shape)
- 
+
 +        if dims and mode in ("AVG", "NORM2") and not x.is_floating_point():
 +            raise ValueError(f"Reduction mode {mode} requires a floating-point input")
 +
@@ -340,13 +340,13 @@ index 80b75754..09545f16 100644
 @@ -138,7 +151,9 @@ def run(tensors: Dict[int, torch.Tensor]) -> None:
          else:
              raise ValueError(f"Unsupported reduction mode: {mode}")
- 
+
 -        if promote:
 +        if out_dtype is not None:
 +            result = result.to(dtype=out_dtype)
 +        elif promote:
              result = result.to(dtype=x.dtype)
- 
+
          _store_planned(tensors, out_uid, result, out_shape)
 diff --git a/src/dnn_benchmarking/validation/providers/pytorch_provider.py b/src/dnn_benchmarking/validation/providers/pytorch_provider.py
 index 8580dfdb..587b9e51 100644
@@ -354,8 +354,8 @@ index 8580dfdb..587b9e51 100644
 +++ b/src/dnn_benchmarking/validation/providers/pytorch_provider.py
 @@ -64,12 +64,21 @@ def _torch_dtype_for_tensor(
      return getattr(torch, dtype_name)
- 
- 
+
+
 -def _numpy_output_for_tensor(tensor: Any, graph_dtype: Optional[str]) -> np.ndarray:
 +def _numpy_output_for_tensor(
 +    torch: Any, tensor: Any, graph_dtype: Optional[str]
@@ -375,8 +375,8 @@ index 8580dfdb..587b9e51 100644
 +    if tensor.dtype == torch.bfloat16:
 +        tensor = tensor.float()
 +    return tensor.numpy()
- 
- 
+
+
  @ReferenceProviderRegistry.register(ReferenceProviderName.PYTORCH.value)
 @@ -202,7 +211,7 @@ def compute_reference(
                      else None
@@ -386,7 +386,7 @@ index 8580dfdb..587b9e51 100644
 +                    data=_numpy_output_for_tensor(torch, tensors[uid], graph_dtype),
                      tensor_uid=uid,
                  )
- 
+
 diff --git a/tests/unit/execution/test_pytorch_ops_dtypes.py b/tests/unit/execution/test_pytorch_ops_dtypes.py
 new file mode 100644
 index 00000000..f65a4456

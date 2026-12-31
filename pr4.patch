@@ -27,7 +27,7 @@ index af9247ba..d42238ad 100644
 +    "int64": 8,
      "uint8": 1,
  }
- 
+
 diff --git a/tests/unit/graph/test_tensor_info_int64.py b/tests/unit/graph/test_tensor_info_int64.py
 new file mode 100644
 index 00000000..9887d55a
@@ -113,7 +113,7 @@ index 0ecdc15e..868ccddf 100644
 @@ -71,6 +72,24 @@ def get_reference_warnings(graph_json: Dict[str, Any]) -> List[str]:
                  "built-in PyTorch operator time."
              )
- 
+
 +        elif op_type == "SdpaAttributes":
 +            if _optional_uid(node, "stats_tensor_uid") is not None:
 +                warnings.append(
@@ -138,7 +138,7 @@ index 0ecdc15e..868ccddf 100644
 @@ -80,6 +99,30 @@ def get_reference_warnings(graph_json: Dict[str, Any]) -> List[str]:
                  "built-in PyTorch operator time."
              )
- 
+
 +        elif op_type == "BatchnormInferenceAttributes":
 +            warnings.append(
 +                f"{name}: BatchnormInferenceAttributes uses a manual affine formula "
