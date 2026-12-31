@@ -15,6 +15,7 @@ DTYPE_SIZES = {
     "double": 8,
     "int8": 1,
     "int32": 4,
+    "int64": 8,
     "uint8": 1,
 }
 
