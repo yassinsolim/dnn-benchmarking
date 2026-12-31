@@ -64,12 +64,21 @@ def _torch_dtype_for_tensor(
     return getattr(torch, dtype_name)
 
 
-def _numpy_output_for_tensor(tensor: Any, graph_dtype: Optional[str]) -> np.ndarray:
+def _numpy_output_for_tensor(
+    torch: Any, tensor: Any, graph_dtype: Optional[str]
+) -> np.ndarray:
+    # Round to the declared storage precision first: handlers may return a wider
+    # tensor (e.g. fp32 RMSNorm inv_rms for a half output), and comparing that
+    # with the engine's rounded buffer would report rounding as engine error.
+    dtype_name = _TORCH_DTYPE_BY_GRAPH_TYPE.get(graph_dtype or "")
+    tensor = tensor.detach().cpu()
+    if dtype_name is not None:
+        tensor = tensor.to(dtype=getattr(torch, dtype_name))
     # NumPy has no native bfloat16 dtype. Convert BF16 tensors to float32
     # numeric values rather than returning their uint16 storage encoding.
-    if graph_dtype == "bfloat16":
-        return tensor.detach().cpu().to(dtype=tensor.float().dtype).numpy()
-    return tensor.detach().cpu().numpy()
+    if tensor.dtype == torch.bfloat16:
+        tensor = tensor.float()
+    return tensor.numpy()
 
 
 @ReferenceProviderRegistry.register(ReferenceProviderName.PYTORCH.value)
@@ -202,7 +211,7 @@ class PyTorchReferenceProvider(ReferenceProvider):
                     else None
                 )
                 results[uid] = ReferenceOutput(
-                    data=_numpy_output_for_tensor(tensors[uid], graph_dtype),
+                    data=_numpy_output_for_tensor(torch, tensors[uid], graph_dtype),
                     tensor_uid=uid,
                 )
 
