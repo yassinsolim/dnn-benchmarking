@@ -1,0 +1,276 @@
+From 5fe786138c3ff83565c74992c48ac9d3ecd83670 Mon Sep 17 00:00:00 2001
+From: Yassin Soliman <108886216+yassinsolim@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 23:02:31 -0600
+Subject: [PATCH 1/2] fix(graph): size int64 tensors at 8 bytes per element
+
+hipDNN graphs can declare int64 tensors, but DTYPE_SIZES had no entry for
+them, so TensorInfo fell back to 4 bytes per element. That halved the I/O
+bytes and GB/s, and BufferManager allocated half of the device memory the
+kernel reads or writes.
+
+The input path still encodes int64 data as float32. That mismatch now fails
+with a size error instead of running the kernel past the allocation.
+---
+ src/dnn_benchmarking/graph/tensor_info.py  |  1 +
+ tests/unit/graph/test_tensor_info_int64.py | 47 ++++++++++++++++++++++
+ 2 files changed, 48 insertions(+)
+ create mode 100644 tests/unit/graph/test_tensor_info_int64.py
+
+diff --git a/src/dnn_benchmarking/graph/tensor_info.py b/src/dnn_benchmarking/graph/tensor_info.py
+index af9247ba..d42238ad 100644
+--- a/src/dnn_benchmarking/graph/tensor_info.py
++++ b/src/dnn_benchmarking/graph/tensor_info.py
+@@ -15,6 +15,7 @@
+     "double": 8,
+     "int8": 1,
+     "int32": 4,
++    "int64": 8,
+     "uint8": 1,
+ }
+ 
+diff --git a/tests/unit/graph/test_tensor_info_int64.py b/tests/unit/graph/test_tensor_info_int64.py
+new file mode 100644
+index 00000000..9887d55a
+--- /dev/null
++++ b/tests/unit/graph/test_tensor_info_int64.py
+@@ -0,0 +1,47 @@
++# Copyright © Advanced Micro Devices, Inc., or its affiliates.
++# SPDX-License-Identifier:  MIT
++
++"""int64 tensors must be sized at 8 bytes per element, as hipDNN sizes them."""
++
++import warnings
++
++import pytest
++
++from dnn_benchmarking.execution.buffer_manager import BufferManager
++from dnn_benchmarking.graph.tensor_info import TensorInfo
++from dnn_benchmarking.metrics.analytical import compute_io_bytes
++
++
++def _int64_output(**overrides) -> TensorInfo:
++    # hipDNN's JSON writes the type as "int64".
++    tensor_json = {"uid": 1, "dims": [2, 3], "data_type": "int64", **overrides}
++    return TensorInfo.from_json(tensor_json, is_output=True)
++
++
++@pytest.mark.parametrize(
++    "overrides, expected_bytes",
++    [
++        ({}, 6 * 8),
++        # Padded rows: (2 - 1) * 4 + (3 - 1) * 1 + 1 = 7 storage elements.
++        ({"strides": [4, 1]}, 7 * 8),
++        ({"dims": [0, 3]}, 0),
++    ],
++)
++def test_int64_footprint_is_eight_bytes_per_element(overrides, expected_bytes) -> None:
++    tensor = _int64_output(**overrides)
++
++    with warnings.catch_warnings():
++        warnings.simplefilter("error")
++        assert tensor.size_bytes == expected_bytes
++        assert compute_io_bytes([tensor]) == expected_bytes
++
++
++def test_int64_device_buffer_holds_every_element() -> None:
++    """A half-size buffer would let the kernel write past the allocation."""
++    torch = pytest.importorskip("torch")
++    manager = BufferManager([_int64_output()], device="cpu")
++    manager.allocate_all()
++
++    buffer = manager._buffers[1]
++
++    assert buffer.view(torch.int64).numel() == 6
+
+From 6aceef62ee491e934c2fbab1bc1cedaf3774afa9 Mon Sep 17 00:00:00 2001
+From: Yassin Soliman <108886216+yassinsolim@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 23:02:31 -0600
+Subject: [PATCH 2/2] fix(pytorch): report all manual work in the reference row
+
+get_reference_warnings promises to name every handler that is not solely a
+built-in PyTorch operator, but it stayed silent for forward SDPA with a
+stats output (a second attention-score matmul), paged SDPA, inference
+batchnorm, running-statistic updates and batchnorm backward without saved
+statistics. Their timings were presented as plain PyTorch operator time.
+---
+ .../execution/pytorch_ops/_warnings.py        |  43 ++++++++
+ .../test_pytorch_reference_warnings.py        | 102 ++++++++++++++++++
+ 2 files changed, 145 insertions(+)
+ create mode 100644 tests/unit/execution/test_pytorch_reference_warnings.py
+
+diff --git a/src/dnn_benchmarking/execution/pytorch_ops/_warnings.py b/src/dnn_benchmarking/execution/pytorch_ops/_warnings.py
+index 0ecdc15e..868ccddf 100644
+--- a/src/dnn_benchmarking/execution/pytorch_ops/_warnings.py
++++ b/src/dnn_benchmarking/execution/pytorch_ops/_warnings.py
+@@ -12,6 +12,7 @@
+     _is_float32_compute,
+     _node_param,
+     _node_uid,
++    _optional_uid,
+ )
+ from .handlers.norm import _rmsnorm_graph_can_use_builtin
+ from .handlers.reduction import _reduction_mode_name
+@@ -71,6 +72,24 @@ def get_reference_warnings(graph_json: Dict[str, Any]) -> List[str]:
+                 "built-in PyTorch operator time."
+             )
+ 
++        elif op_type == "SdpaAttributes":
++            if _optional_uid(node, "stats_tensor_uid") is not None:
++                warnings.append(
++                    f"{name}: SdpaAttributes computes the requested stats "
++                    "(log-sum-exp) output manually, repeating the attention-score "
++                    "matmul outside the PyTorch SDPA operator; PyTorch reference "
++                    "timing is not solely built-in PyTorch operator time."
++                )
++            if any(
++                _optional_uid(node, key) is not None
++                for key in ("page_table_k_tensor_uid", "page_table_v_tensor_uid")
++            ):
++                warnings.append(
++                    f"{name}: SdpaAttributes gathers the paged KV cache manually and "
++                    "runs one PyTorch SDPA call per sequence; PyTorch reference "
++                    "timing is not solely built-in PyTorch operator time."
++                )
++
+         elif op_type == "SdpaBackwardAttributes":
+             warnings.append(
+                 f"{name}: SdpaBackwardAttributes uses a manual flash-attention "
+@@ -80,6 +99,30 @@ def get_reference_warnings(graph_json: Dict[str, Any]) -> List[str]:
+                 "built-in PyTorch operator time."
+             )
+ 
++        elif op_type == "BatchnormInferenceAttributes":
++            warnings.append(
++                f"{name}: BatchnormInferenceAttributes uses a manual affine formula "
++                "because PyTorch batch_norm takes a variance, not hipDNN's inverse "
++                "variance; PyTorch reference timing is not solely built-in PyTorch "
++                "operator time."
++            )
++
++        elif op_type == "BatchnormAttributes":
++            if _optional_uid(node, "next_running_mean_tensor_uid") is not None:
++                warnings.append(
++                    f"{name}: BatchnormAttributes updates the running statistics "
++                    "manually; PyTorch reference timing is not solely built-in "
++                    "PyTorch operator time."
++                )
++
++        elif op_type == "BatchnormBackwardAttributes":
++            if _optional_uid(node, "mean_tensor_uid") is None:
++                warnings.append(
++                    f"{name}: BatchnormBackwardAttributes without saved statistics "
++                    "recomputes mean and variance manually; PyTorch reference timing "
++                    "is not solely built-in PyTorch operator time."
++                )
++
+         elif op_type == "ReductionAttributes":
+             if (
+                 _reduction_mode_name(_node_param(node, "mode", "NOT_SET"))
+diff --git a/tests/unit/execution/test_pytorch_reference_warnings.py b/tests/unit/execution/test_pytorch_reference_warnings.py
+new file mode 100644
+index 00000000..ae353b73
+--- /dev/null
++++ b/tests/unit/execution/test_pytorch_reference_warnings.py
+@@ -0,0 +1,102 @@
++# Copyright © Advanced Micro Devices, Inc., or its affiliates.
++# SPDX-License-Identifier:  MIT
++
++"""Reference warnings must cover every handler that does manual work."""
++
++import pytest
++
++pytest.importorskip("torch")
++
++from dnn_benchmarking.execution import pytorch_ops
++
++_NOT_BUILTIN = "not solely built-in PyTorch operator time"
++
++_SDPA_INPUTS = {"q_tensor_uid": 1, "k_tensor_uid": 2, "v_tensor_uid": 3}
++
++
++def _warnings_for(op_type, inputs, outputs):
++    node = {"name": "op", "type": op_type, "inputs": inputs, "outputs": outputs}
++    return pytorch_ops.get_reference_warnings({"tensors": [], "nodes": [node]})
++
++
++@pytest.mark.parametrize(
++    "op_type, inputs, outputs, reason",
++    [
++        pytest.param(
++            "SdpaAttributes",
++            _SDPA_INPUTS,
++            {"o_tensor_uid": 4, "stats_tensor_uid": 5},
++            "log-sum-exp",
++            id="sdpa-stats",
++        ),
++        pytest.param(
++            "SdpaAttributes",
++            {
++                **_SDPA_INPUTS,
++                "page_table_k_tensor_uid": 5,
++                "page_table_v_tensor_uid": 6,
++                "seq_len_kv_tensor_uid": 7,
++            },
++            {"o_tensor_uid": 4},
++            "paged KV cache",
++            id="sdpa-paged",
++        ),
++        pytest.param(
++            "BatchnormInferenceAttributes",
++            {"x_tensor_uid": 1, "mean_tensor_uid": 2, "inv_variance_tensor_uid": 3},
++            {"y_tensor_uid": 4},
++            "inverse variance",
++            id="batchnorm-inference",
++        ),
++        pytest.param(
++            "BatchnormAttributes",
++            {
++                "x_tensor_uid": 1,
++                "prev_running_mean_tensor_uid": 2,
++                "prev_running_variance_tensor_uid": 3,
++                "momentum_tensor_uid": 4,
++            },
++            {
++                "y_tensor_uid": 5,
++                "next_running_mean_tensor_uid": 6,
++                "next_running_variance_tensor_uid": 7,
++            },
++            "running statistics",
++            id="batchnorm-running-stats",
++        ),
++        pytest.param(
++            "BatchnormBackwardAttributes",
++            {"dy_tensor_uid": 1, "x_tensor_uid": 2, "scale_tensor_uid": 3},
++            {"dx_tensor_uid": 4},
++            "recomputes mean and variance",
++            id="batchnorm-backward-no-stats",
++        ),
++    ],
++)
++def test_manual_reference_work_is_reported(op_type, inputs, outputs, reason) -> None:
++    warnings = _warnings_for(op_type, inputs, outputs)
++
++    assert len(warnings) == 1
++    assert warnings[0].startswith(f"op: {op_type} ")
++    assert reason in warnings[0]
++    assert _NOT_BUILTIN in warnings[0]
++
++
++@pytest.mark.parametrize(
++    "op_type, inputs, outputs",
++    [
++        ("SdpaAttributes", _SDPA_INPUTS, {"o_tensor_uid": 4}),
++        (
++            "BatchnormAttributes",
++            {"x_tensor_uid": 1},
++            {"y_tensor_uid": 2, "mean_tensor_uid": 3},
++        ),
++        (
++            "BatchnormBackwardAttributes",
++            {"x_tensor_uid": 1, "mean_tensor_uid": 2, "inv_variance_tensor_uid": 3},
++            {"dx_tensor_uid": 4},
++        ),
++    ],
++)
++def test_builtin_paths_are_not_reported(op_type, inputs, outputs) -> None:
++    assert _warnings_for(op_type, inputs, outputs) == []

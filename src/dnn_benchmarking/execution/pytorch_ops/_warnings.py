@@ -12,6 +12,7 @@ from ._common import (
     _is_float32_compute,
     _node_param,
     _node_uid,
+    _optional_uid,
 )
 from .handlers.norm import _rmsnorm_graph_can_use_builtin
 from .handlers.reduction import _reduction_mode_name
@@ -71,6 +72,24 @@ def get_reference_warnings(graph_json: Dict[str, Any]) -> List[str]:
                 "built-in PyTorch operator time."
             )
 
+        elif op_type == "SdpaAttributes":
+            if _optional_uid(node, "stats_tensor_uid") is not None:
+                warnings.append(
+                    f"{name}: SdpaAttributes computes the requested stats "
+                    "(log-sum-exp) output manually, repeating the attention-score "
+                    "matmul outside the PyTorch SDPA operator; PyTorch reference "
+                    "timing is not solely built-in PyTorch operator time."
+                )
+            if any(
+                _optional_uid(node, key) is not None
+                for key in ("page_table_k_tensor_uid", "page_table_v_tensor_uid")
+            ):
+                warnings.append(
+                    f"{name}: SdpaAttributes gathers the paged KV cache manually and "
+                    "runs one PyTorch SDPA call per sequence; PyTorch reference "
+                    "timing is not solely built-in PyTorch operator time."
+                )
+
         elif op_type == "SdpaBackwardAttributes":
             warnings.append(
                 f"{name}: SdpaBackwardAttributes uses a manual flash-attention "
@@ -79,6 +98,30 @@ def get_reference_warnings(graph_json: Dict[str, Any]) -> List[str]:
                 "consume external stats, so PyTorch reference timing is not solely "
                 "built-in PyTorch operator time."
             )
+
+        elif op_type == "BatchnormInferenceAttributes":
+            warnings.append(
+                f"{name}: BatchnormInferenceAttributes uses a manual affine formula "
+                "because PyTorch batch_norm takes a variance, not hipDNN's inverse "
+                "variance; PyTorch reference timing is not solely built-in PyTorch "
+                "operator time."
+            )
+
+        elif op_type == "BatchnormAttributes":
+            if _optional_uid(node, "next_running_mean_tensor_uid") is not None:
+                warnings.append(
+                    f"{name}: BatchnormAttributes updates the running statistics "
+                    "manually; PyTorch reference timing is not solely built-in "
+                    "PyTorch operator time."
+                )
+
+        elif op_type == "BatchnormBackwardAttributes":
+            if _optional_uid(node, "mean_tensor_uid") is None:
+                warnings.append(
+                    f"{name}: BatchnormBackwardAttributes without saved statistics "
+                    "recomputes mean and variance manually; PyTorch reference timing "
+                    "is not solely built-in PyTorch operator time."
+                )
 
         elif op_type == "ReductionAttributes":
             if (
