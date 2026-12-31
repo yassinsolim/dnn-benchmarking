@@ -23,7 +23,8 @@ The split keeps the per-call telemetry methods on the probe focused on
 fragile import / init / handle-lookup logic in one testable place.
 """
 
-from typing import Any, Dict, Optional
+import os
+from typing import Any, Dict, List, Optional
 
 from ._diagnostic import warn_once
 
@@ -97,8 +98,50 @@ def is_amdsmi_available() -> bool:
         import amdsmi  # noqa: F401
 
         return True
-    except ImportError:
+    except Exception:
+        # Not just ImportError: without libamd_smi.so the bindings raise
+        # KeyError or OSError while importing, depending on the version.
         return False
+
+
+def _physical_gpu_index(device_index: int) -> Optional[int]:
+    """Map a GPU index as this process sees it to the host's GPU index.
+
+    amdsmi lists every GPU and ignores the visibility variables. The ROCm
+    runtime applies ROCR_VISIBLE_DEVICES first; HIP_VISIBLE_DEVICES (or its
+    alias CUDA_VISIBLE_DEVICES) then indexes into what is left. Returns None
+    when the index is not visible or the entry is not an ordinal (a UUID).
+    """
+    hip_visible = os.environ.get("HIP_VISIBLE_DEVICES") or os.environ.get(
+        "CUDA_VISIBLE_DEVICES"
+    )
+    for visible in (hip_visible, os.environ.get("ROCR_VISIBLE_DEVICES")):
+        if not visible:
+            continue
+        entries = [entry.strip() for entry in visible.split(",")]
+        if device_index >= len(entries) or not entries[device_index].isdecimal():
+            return None
+        device_index = int(entries[device_index])
+    return device_index
+
+
+def _amdsmi_index(amdsmi: Any, handles: List[Any], hip_id: int) -> int:
+    """Map a host HIP id to its position in amdsmi's list; the orders can differ.
+
+    Falls back to the same position when amdsmi does not report HIP ids
+    (before ROCm 6.4).
+    """
+    query = getattr(amdsmi, "amdsmi_get_gpu_enumeration_info", None)
+    if query is None:
+        return hip_id
+    for position, handle in enumerate(handles):
+        try:
+            info = query(handle)
+        except amdsmi.AmdSmiException:
+            continue
+        if info.get("hip_id") == hip_id:
+            return position
+    return hip_id
 
 
 class AmdsmiSession:
@@ -128,14 +171,18 @@ class AmdsmiSession:
         except ImportError:
             warn_once("amdsmi", "module not installed; GPU snapshot disabled")
             return None
+        except Exception as e:
+            warn_once("amdsmi", f"import failed ({e!r}); GPU snapshot disabled")
+            return None
         return amdsmi
 
     def handle(self, device_index: int) -> Optional[Any]:
         """Return the amdsmi processor handle for ``device_index``.
 
-        Lazily runs ``amdsmi_init`` on first use. Returns ``None`` if
-        amdsmi is missing, init fails, the handle list is unavailable,
-        or the device index is out of range.
+        ``device_index`` counts the GPUs visible to this process. Lazily
+        runs ``amdsmi_init`` on first use. Returns ``None`` if amdsmi is
+        missing, init fails, the handle list is unavailable, or the device
+        index is out of range or cannot be mapped to a host GPU.
         """
         if device_index in self._handles:
             return self._handles[device_index]
@@ -158,15 +205,25 @@ class AmdsmiSession:
             warn_once("amdsmi", f"get_processor_handles failed: {e}")
             return None
 
-        if not handles or device_index >= len(handles):
+        physical_index = _physical_gpu_index(device_index)
+        if physical_index is None:
             warn_once(
                 "amdsmi",
-                f"device index {device_index} out of range "
+                f"cannot map device index {device_index} to a host GPU from the "
+                "*_VISIBLE_DEVICES variables; GPU snapshot disabled",
+            )
+            return None
+
+        position = _amdsmi_index(amdsmi, handles, physical_index)
+        if position >= len(handles):
+            warn_once(
+                "amdsmi",
+                f"device index {physical_index} out of range "
                 f"({len(handles)} handles)",
             )
             return None
 
-        self._handles[device_index] = handles[device_index]
+        self._handles[device_index] = handles[position]
         return self._handles[device_index]
 
 
@@ -313,25 +370,34 @@ class GpuSmiProbe:
 
         try:
             asic = amdsmi.amdsmi_get_gpu_asic_info(handle)
-            cus = asic.get("num_of_compute_units") or asic.get("num_compute_units")
-            if cus is not None:
-                info["gpu_compute_units"] = int(cus)
+            cus = _first_available(
+                asic.get("num_of_compute_units"), asic.get("num_compute_units")
+            )
+            info["gpu_compute_units"] = _optional_int(cus)
         except (amdsmi.AmdSmiException, KeyError, TypeError, ValueError) as e:
             warn_once("amdsmi", f"asic_info failed: {e}")
 
         try:
             vram = amdsmi.amdsmi_get_gpu_vram_info(handle)
-            size_mb = vram.get("vram_size") or vram.get("vram_size_mb")
+            size_mb = _optional_float(
+                _first_available(vram.get("vram_size"), vram.get("vram_size_mb"))
+            )
             if size_mb is not None:
-                info["gpu_hbm_gb"] = round(float(size_mb) / 1024.0, 2)
+                info["gpu_hbm_gb"] = round(size_mb / 1024.0, 2)
         except (amdsmi.AmdSmiException, KeyError, TypeError, ValueError) as e:
             warn_once("amdsmi", f"vram_info failed: {e}")
 
         try:
             pcie = amdsmi.amdsmi_get_pcie_info(handle)
+            static = pcie.get("pcie_static") or {}
             metric = pcie.get("pcie_metric") or {}
-            gen = metric.get("pcie_speed") or pcie.get("pcie_speed")
-            width = metric.get("pcie_width") or pcie.get("pcie_lanes")
+            # pcie_speed is a transfer rate in MT/s (16000 for Gen4), not the
+            # generation; that is pcie_interface_version.
+            gen = _first_available(
+                static.get("pcie_interface_version"),
+                pcie.get("pcie_interface_version"),
+            )
+            width = _first_available(metric.get("pcie_width"), pcie.get("pcie_lanes"))
             if gen is not None and width is not None:
                 info["gpu_pcie_link"] = f"gen{gen} x{width}"
         except (amdsmi.AmdSmiException, KeyError, TypeError, ValueError) as e:
@@ -339,8 +405,10 @@ class GpuSmiProbe:
 
         try:
             driver = amdsmi.amdsmi_get_gpu_driver_info(handle)
-            ver = driver.get("driver_version") or driver.get("driver_name")
-            if ver:
+            ver = _first_available(
+                driver.get("driver_version"), driver.get("driver_name")
+            )
+            if ver is not None:
                 info["amdgpu_driver_version"] = str(ver)
         except (
             AttributeError,

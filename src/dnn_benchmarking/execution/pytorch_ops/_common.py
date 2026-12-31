@@ -9,6 +9,7 @@ from typing import Any, Dict, Iterable, Optional, Sequence, Tuple
 import torch
 
 from ...common.exceptions import UnsupportedGraphError
+from ..pytorch_buffer_manager import TORCH_DTYPE_MAP
 
 __all__ = [
     "_as_tuple",
@@ -20,6 +21,7 @@ __all__ = [
     "_optional_uid",
     "_tensor",
     "_tensor_shape",
+    "_declared_dtype",
     "_store_tensor",
     "_store_channel_tensor",
     "_channel_values",
@@ -133,6 +135,18 @@ def _tensor_shape(graph_json: Dict[str, Any], uid: int) -> Optional[Tuple[int, .
     return None
 
 
+def _declared_dtype(graph_json: Dict[str, Any], uid: int) -> Optional[torch.dtype]:
+    """Dtype the graph declares for ``uid``, or None when it declares none.
+
+    Read from the graph because outputs are not always pre-allocated: the CPU
+    validation provider passes only the inputs in the tensor map.
+    """
+    for tensor_json in graph_json.get("tensors", []):
+        if tensor_json.get("uid") == uid:
+            return TORCH_DTYPE_MAP.get(str(tensor_json.get("data_type")).lower())
+    return None
+
+
 def _store_tensor(
     tensors: Dict[int, torch.Tensor], uid: int, value: torch.Tensor
 ) -> None:
@@ -187,10 +201,10 @@ def _channel_values(
 
 def _effective_compute_type(node: Dict[str, Any], graph_json: Dict[str, Any]) -> str:
     """Resolve a node's compute_data_type: node value, else graph-level, else 'float'."""
-    cdt = node.get("compute_data_type")
-    if not cdt or str(cdt).lower() == "unset":
-        cdt = graph_json.get("compute_data_type", "float")
-    return str(cdt)
+    for cdt in (node.get("compute_data_type"), graph_json.get("compute_data_type")):
+        if cdt and str(cdt).lower() != "unset":
+            return str(cdt)
+    return "float"
 
 
 def _is_float32_compute(node: Dict[str, Any], graph_json: Dict[str, Any]) -> bool:

@@ -46,7 +46,8 @@ from ._diagnostic import warn_once
 
 
 def _preferred_rocm_root() -> str:
-    return os.environ.get("ROCM_PATH", "/opt/rocm")
+    # An empty ROCM_PATH means unset, as in common.rocm_runtime.
+    return os.environ.get("ROCM_PATH") or "/opt/rocm"
 
 
 def _wheel_rocm_installed() -> bool:
