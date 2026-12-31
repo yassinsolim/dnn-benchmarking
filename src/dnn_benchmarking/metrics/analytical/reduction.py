@@ -18,7 +18,13 @@ def reduction_flops(
 ) -> Optional[int]:
     """Reduction: 1 op/elem of the *input* tensor."""
     inputs = node.get("inputs", {}) or {}
-    in_uid = inputs.get("x_tensor_uid") or inputs.get("in_0_tensor_uid")
+    # hipDNN emits ``in_tensor_uid``; the others are accepted as fallbacks.
+    # No ``or`` chain: tensor UIDs start at 0, which is falsy.
+    in_uid = None
+    for key in ("in_tensor_uid", "x_tensor_uid", "in_0_tensor_uid"):
+        in_uid = inputs.get(key)
+        if in_uid is not None:
+            break
     if in_uid is None:
         return None
     tensor = tensors_by_uid.get(int(in_uid))

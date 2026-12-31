@@ -1,7 +1,7 @@
 # Copyright © Advanced Micro Devices, Inc., or its affiliates.
 # SPDX-License-Identifier:  MIT
 
-"""Tests for ``metrics._artifact_paths.flatten_hostname_dir``.
+"""Tests for the ``metrics._artifact_paths`` helpers.
 
 The helper exists because rocprofv3 always nests its output under a
 ``<hostname>/`` segment with no flag to suppress it. For single-host
@@ -12,6 +12,7 @@ from pathlib import Path
 
 from dnn_benchmarking.metrics._artifact_paths import (
     _strip_results_infix,
+    clear_stale_artifacts,
     flatten_hostname_dir,
 )
 
@@ -117,3 +118,28 @@ class TestFlattenHostnameDir:
         assert (tmp_path / "b.db").read_bytes() == b"b-from-h2"
         assert not host1.exists()
         assert not host2.exists()
+
+
+class TestClearStaleArtifacts:
+    def test_removes_only_matching_files_at_any_depth(self, tmp_path):
+        """rocprofv3 nests output under ``<hostname>/`` when a run is
+        interrupted before flattening, so leftovers can sit at any depth.
+        Everything that is not a named artifact belongs to someone else."""
+        nested = tmp_path / "host"
+        nested.mkdir()
+        (tmp_path / "results.db").write_bytes(b"old")
+        (nested / "1234_results.db").write_bytes(b"old")
+        (tmp_path / "notes.txt").write_text("keep")
+        (nested / "results.pftrace").write_bytes(b"keep")
+
+        clear_stale_artifacts(tmp_path, "*.db")
+
+        assert sorted(p.name for p in tmp_path.rglob("*") if p.is_file()) == [
+            "notes.txt",
+            "results.pftrace",
+        ]
+        assert nested.is_dir()
+
+    def test_missing_directory_is_a_no_op(self, tmp_path):
+        clear_stale_artifacts(tmp_path / "never-created", "*.db")
+        assert not (tmp_path / "never-created").exists()

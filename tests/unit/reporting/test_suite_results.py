@@ -780,3 +780,44 @@ class TestSuiteMetadataSelectionEnv:
         assert env["HIPDNN_DISABLE_EXACT_ENGINE_CACHE"] is None
         assert env["HIPDNN_DISABLE_CACHE"] is None
         assert env["HIPDNN_FORCE_BENCHMARKING"] is None
+
+
+def _reject_json_constant(token: str) -> None:
+    raise ValueError(f"non-standard JSON constant: {token}")
+
+
+class TestStrictJsonOutput:
+    """The --output file must be standard JSON even for broken outputs."""
+
+    @pytest.mark.parametrize("bad", [float("inf"), float("-inf"), float("nan")])
+    def test_non_finite_diffs_serialize_as_null(self, bad: float) -> None:
+        """NaN/Inf outputs and shape mismatches report an infinite diff.
+
+        json.dumps wrote that as a bare ``Infinity``/``NaN`` token, which jq
+        and JSON.parse reject, making the whole results file unreadable.
+        """
+        correctness = CorrectnessResult(
+            execution_success=True,
+            tolerance_match=False,
+            rtol=1e-5,
+            atol=1e-8,
+            max_abs_diff=bad,
+            max_rel_diff=0.25,
+            error_message="actual contains NaN or Inf values",
+        )
+        pe = ProviderEngineResult(
+            provider="miopen", engine_id=0, status="success", correctness=correctness
+        )
+        suite = SuiteResult.from_graph_results(
+            [GraphResult(graph_name="g", graph_path="/p/g.json", results=[pe])],
+            total_graphs=1,
+        )
+
+        data = json.loads(suite.to_json(), parse_constant=_reject_json_constant)
+
+        written = data["graphs"][0]["results"][0]["correctness"]
+        assert written["max_abs_diff"] is None
+        assert written["max_rel_diff"] == 0.25
+        assert written["passed"] is False
+        assert written["error_message"] == "actual contains NaN or Inf values"
+        assert data["metadata"]["fail_combinations"] == 1

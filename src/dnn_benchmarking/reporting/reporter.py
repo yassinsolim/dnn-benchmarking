@@ -484,7 +484,27 @@ class Reporter:
             self._print(
                 "  " + "  ".join(row[i].ljust(widths[i]) for i in range(len(row)))
             )
+        # The table only has room for "error"/"failed"; without the reason a
+        # non-zero exit is unexplained unless the run is repeated with -v.
+        for pe in graph_result.results:
+            reason = self._pe_failure_reason(pe)
+            if reason:
+                self._print(f"  {pe.provider} {self._pe_status(pe)}: {reason}")
         self._print("")
+
+    @staticmethod
+    def _pe_failure_reason(pe: ProviderEngineResult) -> Optional[str]:
+        """Why a row errored or failed validation; None for other rows."""
+        if pe.status == "error":
+            return pe.error_message or "execution failed"
+        if (
+            pe.status == "success"
+            and pe.role != "reference"
+            and pe.correctness is not None
+            and pe.correctness.tolerance_match is False
+        ):
+            return pe.correctness.error_message
+        return None
 
     @staticmethod
     def _pe_status(pe: ProviderEngineResult) -> str:
@@ -653,8 +673,10 @@ class Reporter:
                 f"  Warm OOTB:     {d.baseline_mean_ms:.3f} ms   "
                 "(heuristic plan, re-timed after the sweep)"
             )
+            # delta_ms is baseline - tuned, so a negative value is a slowdown.
+            direction = "faster" if d.delta_ms >= 0 else "slower"
             self._print(
-                f"  Tuned vs warm OOTB: {d.delta_ms:+.3f} ms faster, "
+                f"  Tuned vs warm OOTB: {abs(d.delta_ms):.3f} ms {direction}, "
                 f"{d.speedup:.2f}x  (basis: {d.basis})"
             )
         self._print("")
@@ -885,8 +907,11 @@ class Reporter:
         status = "PASSED" if correctness.tolerance_match else "FAILED"
         self._print(f"Reference Validation: {status}")
         self._print(f"  Provider: {suite_config.validation.provider.value}")
-        self._print(f"  (rtol={correctness.rtol:.0e}, atol={correctness.atol:.0e})")
+        # :g keeps every significant digit; :.0e printed rtol=1.5e-3 as 2e-03.
+        self._print(f"  (rtol={correctness.rtol:g}, atol={correctness.atol:g})")
         if not correctness.tolerance_match:
+            if correctness.error_message:
+                self._print(f"  Reason: {correctness.error_message}")
             if correctness.max_abs_diff is not None:
                 self._print(f"  Max abs diff: {correctness.max_abs_diff:.2e}")
             if correctness.max_rel_diff is not None:
@@ -937,7 +962,7 @@ class Reporter:
         status = "PASSED" if passed else "FAILED"
         self._print(f"Reference Validation: {status}")
         self._print(f"  Provider: {provider_name}")
-        self._print(f"  (rtol={rtol:.0e}, atol={atol:.0e})")
+        self._print(f"  (rtol={rtol:g}, atol={atol:g})")
         if not passed:
             self._print(f"  Max abs diff: {max_abs_diff:.2e}")
             self._print(f"  Max rel diff: {max_rel_diff:.2e}")

@@ -28,6 +28,29 @@ def find_first(search_dir: Path, pattern: str) -> Optional[Path]:
     return candidates[0] if candidates else None
 
 
+def clear_stale_artifacts(out_dir: Path, *patterns: str) -> None:
+    """Delete a previous run's files matching ``patterns`` under ``out_dir``.
+
+    The per-(graph, engine, source) directory is stable across runs, and
+    the sources locate their output with ``find_first``. When the tool then
+    writes nothing (an unsupported flag that still exits 0, a crash before
+    the first write), the files of an earlier run were picked up and
+    reported as this run's results. Only the named artifacts are removed,
+    never the directory or anything else in it.
+    """
+    if not out_dir.exists():
+        return
+    for pattern in patterns:
+        for stale in list(out_dir.rglob(pattern)):
+            if stale.is_file():
+                try:
+                    stale.unlink()
+                except OSError:
+                    # Best effort: a locked file is reported by the tool
+                    # itself when it fails to overwrite it.
+                    pass
+
+
 def _strip_results_infix(name: str) -> str:
     """Drop the ``_results`` infix rocprofv3 hardcodes into output filenames.
 

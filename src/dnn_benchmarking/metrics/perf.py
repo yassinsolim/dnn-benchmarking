@@ -27,7 +27,7 @@ import subprocess
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-from ._artifact_paths import DEFAULT_PROFILING_TIMEOUT_S
+from ._artifact_paths import DEFAULT_PROFILING_TIMEOUT_S, clear_stale_artifacts
 from ._diagnostic import warn_once
 from ._subprocess import run_capped
 
@@ -216,6 +216,9 @@ def run(
     # and the user-facing path stays short.
     out_dir.mkdir(parents=True, exist_ok=True)
     csv_path = out_dir / "perf.csv"
+    # perf's exit status is not checked below, so a CSV left by an earlier
+    # run would be parsed as this run's counters if perf fails to start.
+    clear_stale_artifacts(out_dir, csv_path.name)
     argv = _build_argv(events, csv_path, inner_argv, binary)
 
     subprocess_timeout = timeout_s or None

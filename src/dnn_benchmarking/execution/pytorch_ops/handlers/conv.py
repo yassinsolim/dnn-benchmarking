@@ -20,8 +20,36 @@ def _validate_cross_correlation(node: Dict[str, Any]) -> None:
         )
 
 
-def _conv_padding(node: Dict[str, Any]) -> Tuple[Tuple[int, ...], Tuple[int, ...]]:
-    pre = tuple(_as_tuple(_node_param(node, "pre_padding", [0, 0]), [0, 0]))
+def _conv_spatial_rank(node: Dict[str, Any], graph_json: Dict[str, Any]) -> int:
+    """Spatial rank that omitted stride/dilation/padding attributes default to.
+
+    An explicit attribute decides; otherwise the rank of a declared conv tensor
+    (``[N, C, *spatial]``) does. 2D is assumed when neither is available.
+    """
+    for key in ("stride", "dilation", "pre_padding", "post_padding"):
+        values = _node_param(node, key, None)
+        if values is not None:
+            return len(values)
+    for key in (
+        "w_tensor_uid",
+        "dw_tensor_uid",
+        "x_tensor_uid",
+        "dx_tensor_uid",
+        "y_tensor_uid",
+        "dy_tensor_uid",
+    ):
+        uid = _optional_uid(node, key)
+        shape = _tensor_shape(graph_json, uid) if uid is not None else None
+        if shape is not None and len(shape) > 2:
+            return len(shape) - 2
+    return 2
+
+
+def _conv_padding(
+    node: Dict[str, Any], spatial_rank: int
+) -> Tuple[Tuple[int, ...], Tuple[int, ...]]:
+    zeros = [0] * spatial_rank
+    pre = tuple(_as_tuple(_node_param(node, "pre_padding", zeros), zeros))
     post = tuple(_as_tuple(_node_param(node, "post_padding", pre), pre))
     if len(pre) != len(post):
         raise ValueError("Convolution pre/post padding must have equal rank")
@@ -29,10 +57,11 @@ def _conv_padding(node: Dict[str, Any]) -> Tuple[Tuple[int, ...], Tuple[int, ...
 
 
 def _conv_stride_dilation(
-    node: Dict[str, Any],
+    node: Dict[str, Any], spatial_rank: int
 ) -> Tuple[Tuple[int, ...], Tuple[int, ...]]:
-    stride = tuple(_as_tuple(_node_param(node, "stride", [1, 1]), [1, 1]))
-    dilation = tuple(_as_tuple(_node_param(node, "dilation", [1, 1]), [1, 1]))
+    ones = [1] * spatial_rank
+    stride = tuple(_as_tuple(_node_param(node, "stride", ones), ones))
+    dilation = tuple(_as_tuple(_node_param(node, "dilation", ones), ones))
     if len(stride) != len(dilation):
         raise ValueError("Convolution stride/dilation must have equal rank")
     return stride, dilation
@@ -98,11 +127,13 @@ _CONV_FORWARD_FNS = {1: F.conv1d, 2: F.conv2d, 3: F.conv3d}
 
 def _plan_conv_forward(
     node: Dict[str, Any],
+    graph_json: Dict[str, Any],
 ) -> Callable[[torch.Tensor, torch.Tensor], torch.Tensor]:
     """Parse a forward-conv node once and return a closure applying it to (x, w)."""
     _validate_cross_correlation(node)
-    pre, post = _conv_padding(node)
-    stride, dilation = _conv_stride_dilation(node)
+    spatial_rank = _conv_spatial_rank(node, graph_json)
+    pre, post = _conv_padding(node, spatial_rank)
+    stride, dilation = _conv_stride_dilation(node, spatial_rank)
     conv_fn = _CONV_FORWARD_FNS.get(len(stride))
     if conv_fn is None:
         raise ValueError(
@@ -135,7 +166,7 @@ def compile_conv_fwd(
     x_uid = _required_input_uid(node, "x_tensor_uid")
     w_uid = _required_input_uid(node, "w_tensor_uid")
     y_uid = _required_output_uid(node, "y_tensor_uid")
-    apply_conv = _plan_conv_forward(node)
+    apply_conv = _plan_conv_forward(node, graph_json)
 
     def run(tensors: Dict[int, torch.Tensor]) -> None:
         y = apply_conv(_tensor(tensors, x_uid, node), _tensor(tensors, w_uid, node))
@@ -161,10 +192,11 @@ def compile_conv_bwd(
             f"ConvolutionBwdAttributes missing dx tensor shape for UID {dx_uid}"
         )
 
-    stride, dilation = _conv_stride_dilation(node)
-    pre, post = _conv_padding(node)
+    spatial_rank = _conv_spatial_rank(node, graph_json)
+    stride, dilation = _conv_stride_dilation(node, spatial_rank)
+    pre, post = _conv_padding(node, spatial_rank)
     symmetric = pre == post
-    apply_conv = None if symmetric else _plan_conv_forward(node)
+    apply_conv = None if symmetric else _plan_conv_forward(node, graph_json)
 
     def run(tensors: Dict[int, torch.Tensor]) -> None:
         dy = _tensor(tensors, dy_uid, node)
@@ -210,10 +242,11 @@ def compile_conv_wrw(
             f"ConvolutionWrwAttributes missing dw tensor shape for UID {dw_uid}"
         )
 
-    stride, dilation = _conv_stride_dilation(node)
-    pre, post = _conv_padding(node)
+    spatial_rank = _conv_spatial_rank(node, graph_json)
+    stride, dilation = _conv_stride_dilation(node, spatial_rank)
+    pre, post = _conv_padding(node, spatial_rank)
     symmetric = pre == post
-    apply_conv = None if symmetric else _plan_conv_forward(node)
+    apply_conv = None if symmetric else _plan_conv_forward(node, graph_json)
 
     def run(tensors: Dict[int, torch.Tensor]) -> None:
         x = _tensor(tensors, x_uid, node)

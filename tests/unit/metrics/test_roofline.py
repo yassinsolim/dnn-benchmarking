@@ -195,3 +195,29 @@ class TestFailureModes:
             extra = roofline_mod.run(inner_argv=["python"], out_dir=tmp_path)
         rl = extra["roofline"]
         assert rl["warnings"] == ["no roofline.csv or sysinfo.csv produced"]
+
+    def test_csvs_of_an_earlier_run_are_not_reported_as_this_runs(
+        self, monkeypatch, tmp_path
+    ):
+        """The per-(graph, engine) roofline directory is reused across
+        runs. A run that writes nothing must report nothing, not the
+        ceilings measured by the previous run."""
+        monkeypatch.setattr(
+            roofline_mod,
+            "resolve_rocm_tool",
+            lambda name: "/opt/rocm/bin/rocprof-compute",
+        )
+        previous = tmp_path / "workload" / "gfx90a"
+        previous.mkdir(parents=True)
+        (previous / "roofline.csv").write_text("Empirical_HBM,123\n")
+        (previous / "sysinfo.csv").write_text("gpu,gfx90a\n")
+        (previous / "results_pmc_perf_0.csv").write_text("k,v\n")
+
+        proc = MagicMock(returncode=0, stdout="", stderr="")
+        with patch.object(roofline_mod, "run_capped", return_value=proc):
+            extra = roofline_mod.run(inner_argv=["python"], out_dir=tmp_path)
+        rl = extra["roofline"]
+        assert "roofline_csv" not in rl
+        assert "sysinfo_csv" not in rl
+        assert len(rl["warnings"]) == 1
+        assert "no CSV output" in rl["warnings"][0]

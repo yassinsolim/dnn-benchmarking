@@ -321,3 +321,26 @@ class TestIpcDerivation:
         ipc = extra["perf"]["ipc_user"]
         assert ipc is not None
         assert abs(ipc - (987654321 / 1234567890)) < 1e-6
+
+
+class TestStaleCsv:
+    def test_csv_of_an_earlier_run_is_not_parsed_as_this_runs(
+        self, monkeypatch, tmp_path
+    ):
+        """The per-(graph, engine) perf directory is reused across runs.
+        perf's exit status does not gate parsing, so a perf that fails
+        before writing must not surface the previous run's counters."""
+        monkeypatch.setattr(perf_mod, "_read_perf_paranoid", lambda: 1)
+        monkeypatch.setattr(perf_mod.shutil, "which", lambda _: "/usr/bin/perf")
+        (tmp_path / "perf.csv").write_text(SAMPLE_CSV)
+
+        proc = MagicMock(returncode=129, stdout="", stderr="perf: bad option\n")
+        with patch.object(perf_mod, "run_capped", return_value=proc):
+            extra = perf_mod.run(inner_argv=["python"], out_dir=tmp_path)
+        perf = extra["perf"]
+        assert perf["cycles_user"] is None
+        assert perf["instructions_user"] is None
+        assert perf["ipc_user"] is None
+        assert perf["task_clock_ms"] is None
+        assert "csv_path" not in perf
+        assert perf["returncode"] == 129

@@ -180,28 +180,32 @@ def _paged_input_roles(graph_json: Optional[Dict[str, Any]]) -> Dict[int, str]:
 
 def _paged_metadata(
     graph_json: Optional[Dict[str, Any]],
-) -> Tuple[int, int]:
-    """(page_size, num_pages) taken from the paged K container's own dims.
+) -> Tuple[int, int, int]:
+    """(page_size, num_pages, total_q) read off the paged SDPA node's tensors.
 
     hipDNN has no page-size scalar: the paged K/V container is
     ``[num_blocks, num_kv_heads, page_size, head_size]``, so both facts are read
-    off that tensor instead of being assumed.
+    off that tensor instead of being assumed. ``total_q`` is the packed query
+    length (Q is ``[1, num_query_heads, total_q, head_size]``), or 0 when Q
+    cannot be found.
     """
     if not graph_json:
-        return 0, 0
+        return 0, 0, 0
     tensors = {int(t["uid"]): t for t in graph_json.get("tensors", []) or []}
     for node in graph_json.get("nodes", []) or []:
         inputs = node.get("inputs") or {}
         if inputs.get("page_table_k_tensor_uid") is None:
             continue
-        k = (
-            tensors.get(int(inputs["k_tensor_uid"]))
-            if inputs.get("k_tensor_uid")
-            else None
-        )
+        # UID 0 is a valid tensor UID, so test for presence, not truthiness.
+        k_uid = inputs.get("k_tensor_uid")
+        k = tensors.get(int(k_uid)) if k_uid is not None else None
         if k and len(k.get("dims", [])) == 4:
-            return int(k["dims"][2]), int(k["dims"][0])
-    return 0, 0
+            q_uid = inputs.get("q_tensor_uid")
+            q = tensors.get(int(q_uid)) if q_uid is not None else None
+            q_dims = (q.get("dims") or []) if q else []
+            total_q = int(q_dims[-2]) if len(q_dims) >= 2 else 0
+            return int(k["dims"][2]), int(k["dims"][0]), total_q
+    return 0, 0, 0
 
 
 def _generate_paged_input(
@@ -210,6 +214,7 @@ def _generate_paged_input(
     page_size: int,
     num_pages: int,
     rng: "np.random.RandomState",
+    total_q: int = 0,
 ) -> np.ndarray:
     """Structured data for a paged input.
 
@@ -231,9 +236,21 @@ def _generate_paged_input(
         ids = (np.arange(needed) % max(pool, 1)).astype(dtype)
         return ids.reshape(dims)
 
+    num_seqs = int(np.prod(dims))
+    if role == "seq_len_q" and total_q > 0 and num_seqs > 0:
+        # The sequences are packed along Q's query axis, so the lengths must
+        # sum to exactly that axis: a larger sum reads past Q and a smaller one
+        # leaves output rows unwritten. Any remainder goes to the first
+        # sequences.
+        base, remainder = divmod(total_q, num_seqs)
+        lengths = np.full(num_seqs, base, dtype=dtype)
+        lengths[:remainder] += 1
+        return lengths.reshape(dims)
+
     if role in ("seq_len_q", "seq_len_kv"):
-        # Fill the cache: every sequence uses its whole page allocation, which
-        # is the largest length the page table can legally address.
+        # One full page per sequence: every page-table row holds at least one
+        # block, so this length is always addressable. (seq_len_q only lands
+        # here when the packed Q tensor could not be found.)
         length = page_size if page_size > 0 else 1
         return np.full(dims, length, dtype=dtype)
 
@@ -260,7 +277,9 @@ def generate_input_data(
     rng = np.random.RandomState(seed)
     input_data: Dict[int, np.ndarray] = {}
     paged_roles = _paged_input_roles(graph_json)
-    page_size, num_pages = _paged_metadata(graph_json) if paged_roles else (0, 0)
+    page_size, num_pages, total_q = (
+        _paged_metadata(graph_json) if paged_roles else (0, 0, 0)
+    )
 
     for tensor_info in tensor_infos:
         if tensor_info.is_output or tensor_info.is_virtual:
@@ -275,7 +294,7 @@ def generate_input_data(
         role = paged_roles.get(tensor_info.uid)
         if role is not None:
             input_data[tensor_info.uid] = _generate_paged_input(
-                tensor_info, role, page_size, num_pages, rng
+                tensor_info, role, page_size, num_pages, rng, total_q
             )
             continue
 

@@ -14,6 +14,7 @@ from typing import Any, Dict, List
 
 from ._artifact_paths import (
     DEFAULT_PROFILING_TIMEOUT_S,
+    clear_stale_artifacts,
     find_first,
     flatten_hostname_dir,
 )
@@ -68,6 +69,7 @@ def run(
     # rocprofv3 nests its own <hostname>/<pid>_results.* under -d. Pass
     # out_dir directly so the path doesn't double the hostname segment.
     out_dir.mkdir(parents=True, exist_ok=True)
+    clear_stale_artifacts(out_dir, "*.pftrace")
 
     argv = _build_argv(out_dir, inner_argv, rocprofv3_binary)
 

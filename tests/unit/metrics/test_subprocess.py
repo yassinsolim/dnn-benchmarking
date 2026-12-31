@@ -77,6 +77,20 @@ class TestRunCapped:
         assert proc.returncode == 0
         assert proc.stdout.strip() == "ok"
 
+    def test_undecodable_tool_output_is_kept_not_raised(self):
+        """Profilers echo workload output and kernel names verbatim, so a
+        stray non-UTF-8 byte must not turn a finished pass into a
+        UnicodeDecodeError that discards the whole capture."""
+        code = (
+            "import sys; "
+            "sys.stdout.buffer.write(b'out \\x81\\xff end'); "
+            "sys.stderr.buffer.write(b'err \\x81\\xff tail')"
+        )
+        proc = run_capped([sys.executable, "-c", code], 60)
+        assert proc.returncode == 0
+        assert proc.stdout.startswith("out ") and proc.stdout.endswith(" end")
+        assert proc.stderr.startswith("err ") and proc.stderr.endswith(" tail")
+
     def test_missing_binary_raises_oserror(self, tmp_path):
         with pytest.raises(OSError):
             run_capped([str(tmp_path / "definitely-not-a-binary")], 10)

@@ -118,7 +118,7 @@ def run_internal_profiling(args: argparse.Namespace) -> int:
             plugin_path=plugin_path,
             reference_outputs=None,
             reference_error=None,
-            input_data=generate_input_data(tensor_infos, args.seed),
+            input_data=generate_input_data(tensor_infos, args.seed, graph_json),
             validation_requested=False,
             graph_json=graph_json,
         )

@@ -198,6 +198,43 @@ class TestRunInternalProfilingSuccessPath:
         assert rc == 1
         assert "expected exactly one --plugin-path" in capsys.readouterr().err
 
+    def test_paged_graph_gets_the_inputs_of_the_timed_pass(self, tmp_path, monkeypatch):
+        """Sequence lengths and page tables are derived from the graph.
+
+        Without it the profiled child fed zero-length sequences, so its
+        counters described a different, nearly empty workload than the one
+        the outer run had timed.
+        """
+        import numpy as np
+
+        from dnn_benchmarking.execution.buffer_manager import generate_input_data
+        from dnn_benchmarking.graph.loader import GraphLoader
+
+        graph = (
+            Path(__file__).resolve().parents[3] / "graphs" / "sample_sdpa_paged.json"
+        )
+        loader = GraphLoader()
+        graph_json = loader.load_json(graph)
+        expected = generate_input_data(
+            loader.extract_tensor_info(graph_json), 11, graph_json
+        )
+
+        captured: dict = {}
+        self._patch_stack(monkeypatch, captured)
+        monkeypatch.setattr(internal_profiling, "GraphLoader", GraphLoader)
+        args = self._success_args(tmp_path)
+        args.internal_profiling_graph = graph
+
+        assert internal_profiling.run_internal_profiling(args) == 0
+
+        actual = captured["run_kwargs"]["input_data"]
+        assert actual.keys() == expected.keys()
+        for uid, array in expected.items():
+            np.testing.assert_array_equal(actual[uid], array)
+        # Guard against the test passing on two equally empty workloads.
+        seq_len_uid = graph_json["nodes"][0]["inputs"]["seq_len_q_tensor_uid"]
+        assert np.all(actual[seq_len_uid] > 0)
+
     def test_non_success_status_returns_one(self, tmp_path, monkeypatch, capsys):
         from unittest.mock import MagicMock
 
